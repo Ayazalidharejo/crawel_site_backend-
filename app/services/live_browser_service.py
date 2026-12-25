@@ -117,12 +117,16 @@ INJECTED_SPIDER_JS = r"""
     frame += 1;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    // Fast smooth top-to-bottom scroll of the real webpage
+    // Fast smooth top-to-bottom scroll of the real webpage; signal page_complete ONLY when bottom is reached!
     const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     if (window.scrollY < maxScroll - 4) {
       window.scrollBy(0, 9);
-    } else if (frame % 30 === 0) {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      window.__getIdeaBottomTicks = 0;
+    } else {
+      window.__getIdeaBottomTicks = (window.__getIdeaBottomTicks || 0) + 1;
+      if (window.__getIdeaBottomTicks >= 35) {
+        window.__getIdeaPageComplete = true;
+      }
     }
 
     const targets = getVisibleRealElements();
@@ -252,7 +256,14 @@ def _run_sync_browser(
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            browser = p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                ],
+            )
             context = browser.new_context(
                 viewport={"width": 1024, "height": 580},
                 bypass_csp=True,
@@ -311,6 +322,9 @@ def _run_sync_browser(
                     if not page.evaluate("Boolean(document.getElementById('__getidea_spider_canvas'))"):
                         page.evaluate("window.__getIdeaSpiderActive = false;")
                         page.evaluate(INJECTED_SPIDER_JS)
+                    if page.evaluate("Boolean(window.__getIdeaPageComplete)"):
+                        send({"type": "page_complete", "url": page.url})
+                        break
                 except Exception:
                     pass
 

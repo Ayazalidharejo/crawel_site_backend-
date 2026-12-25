@@ -257,6 +257,23 @@ def _fetch_tranco_background(domain: str) -> None:
     _TRANCO_INFLIGHT.discard(domain)
 
 
+def _estimate_traffic_from_tranco(search_rank: str) -> str:
+    """Free, transparent monthly traffic tier derived from real Tranco Global Top 1M rank."""
+    m = re.search(r"#([\d,]+)", search_rank)
+    if not m:
+        return "<5K / mo (Early)"
+    rank_val = int(m.group(1).replace(",", ""))
+    if rank_val <= 1000:
+        return "10M+ / mo"
+    if rank_val <= 10000:
+        return "1M–10M / mo"
+    if rank_val <= 100000:
+        return "100K–1M / mo"
+    if rank_val <= 500000:
+        return "20K–100K / mo"
+    return "5K–20K / mo"
+
+
 def _lookup_tranco_rank(domain: str) -> tuple[int | None, str]:
     """Non-blocking real global Tranco Top 1M rank lookup (100% verifiable)."""
     if domain in _TRANCO_CACHE:
@@ -330,11 +347,11 @@ def _fetch_live_internet_candidates(limit: int = 35) -> list[dict[str, str]]:
     gh_headers = {"Accept": "application/vnd.github+json", "User-Agent": "GetIdea-2027-Bot"}
 
     with httpx.Client(timeout=8.0, follow_redirects=True) as client:
-        # Source 1: Paginated Open Global GitHub Discovery across ALL categories (pages 1..15)
+        # Source 1: Balanced Global Discovery — Big Giants + Medium SaaS + Small Indie Micro-Tools (pages 1..15)
         gh_queries = [
-            "created:>2025-01-01+stars:>100",
-            "created:>2025-06-01+stars:>50",
-            "created:>2026-01-01+stars:>30",
+            "created:>2024-01-01+stars:>500",
+            "created:>2025-06-01+stars:50..500",
+            "created:>2026-01-01+stars:10..50",
         ]
         for q in gh_queries:
             try:
@@ -369,7 +386,7 @@ def _fetch_live_internet_candidates(limit: int = 35) -> list[dict[str, str]]:
                     if item_resp.status_code != 200:
                         continue
                     item = item_resp.json() or {}
-                    if int(item.get("score") or 0) < 25:
+                    if int(item.get("score") or 0) < 10:
                         continue
                     raw_url = item.get("url")
                     title = str(item.get("title") or "").replace("Show HN:", "").strip()
@@ -398,6 +415,7 @@ class AutoDiscoveryEngine:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._cycle_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -542,20 +560,33 @@ class AutoDiscoveryEngine:
         return self.get_status()
 
     def run_cycle(self, user_id: int | None = None) -> dict[str, Any]:
+        if not self._cycle_lock.acquire(blocking=False):
+            return {"queued": False, "message": "A discovery cycle is already running."}
+        try:
+            return self._run_cycle_locked(user_id=user_id)
+        finally:
+            self._cycle_lock.release()
+
+    def _run_cycle_locked(self, user_id: int | None = None) -> dict[str, Any]:
         with self._lock:
             target_user_id = user_id or self.owner_user_id
             if target_user_id is None:
                 return {"queued": False, "message": "No active user configured for auto-discovery."}
             self.owner_user_id = target_user_id
 
+        if self._has_active_job(target_user_id):
+            return {"queued": False, "message": "A crawl/analysis job is already running."}
+
         db: Session = SessionLocal()
         try:
             sites_with_jobs = select(AnalysisJob.website_id).distinct()
+            sites_with_pages = select(Page.website_id).distinct()
             pending_site = db.scalar(
                 select(Website).where(
                     Website.owner_user_id == target_user_id,
                     Website.status == "discovered",
                     Website.id.notin_(sites_with_jobs),
+                    Website.id.notin_(sites_with_pages),
                 )
             )
             if pending_site is not None:
@@ -738,6 +769,7 @@ class AutoDiscoveryEngine:
                 if is_analyzed:
                     monetization, _evidence = _detect_real_monetization(page_urls, page_text_sample)
                     est_da, search_rank = _lookup_tranco_rank(w.domain)
+                    est_traffic = _estimate_traffic_from_tranco(search_rank)
                     mon_counter[monetization] += 1
                     seo_gap = max(0, 95 - int(seo_score or 70))
                     opp_score = min(98, max(20, int(seo_gap * 0.9 + (20 if monetization != "Content / Free Tool" else 5))))
@@ -745,6 +777,7 @@ class AutoDiscoveryEngine:
                     monetization = "Pending"
                     est_da = None
                     search_rank = "Pending analysis"
+                    est_traffic = "Pending"
                     opp_score = None
 
                 cat_counter[category] += 1
@@ -775,6 +808,7 @@ class AutoDiscoveryEngine:
                         "seo_score": round(seo_score) if seo_score is not None else None,
                         "est_da": est_da,
                         "search_rank": search_rank,
+                        "est_traffic": est_traffic,
                         "opportunity_score": opp_score,
                         "recent_pages": page_urls[:6],
                         "live_snippets": live_snippets[:8],

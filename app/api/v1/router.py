@@ -12,6 +12,7 @@ from app.api.v1.endpoints.websites import router as websites_router
 from app.api.v1.endpoints.auto_discovery import router as auto_discovery_router
 from app.api.v1.endpoints.monitoring import router as monitoring_router
 from app.api.v1.endpoints.live_crawler import router as live_crawler_router
+from app.api.v1.endpoints.agent import router as agent_router
 
 
 # Main version 1 API router.
@@ -27,3 +28,4 @@ api_router.include_router(competitors_router)
 api_router.include_router(auto_discovery_router)
 api_router.include_router(monitoring_router)
 api_router.include_router(live_crawler_router)
+api_router.include_router(agent_router)
