@@ -1,0 +1,837 @@
+import json
+import logging
+import re
+import threading
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+from sqlalchemy import desc, select
+from sqlalchemy.orm import Session
+
+from app.db.session import SessionLocal
+from app.models.analysis import Analysis
+from app.models.analysis_job import AnalysisJob
+from app.models.page import Page
+from app.models.website import Website
+from app.services.analysis_service import (
+    get_website_features,
+    get_website_technologies,
+)
+from app.services.job_service import start_job
+from app.services.website_service import normalize_website_url
+
+logger = logging.getLogger(__name__)
+
+STATE_FILE = Path(__file__).resolve().parents[2] / "auto_discovery_state.json"
+
+EXCLUDED_AGGREGATORS = frozenset(
+    {
+        "github.com",
+        "gist.github.com",
+        "youtube.com",
+        "youtu.be",
+        "twitter.com",
+        "x.com",
+        "reddit.com",
+        "news.ycombinator.com",
+        "medium.com",
+        "substack.com",
+        "linkedin.com",
+        "facebook.com",
+        "instagram.com",
+        "t.co",
+        "arxiv.org",
+        "wikipedia.org",
+        "npmjs.com",
+        "pypi.org",
+        "docs.google.com",
+        "drive.google.com",
+        "producthunt.com",
+    }
+)
+
+DISCOVERY_CATALOG: dict[str, list[dict[str, str]]] = {
+    "AI Tools": [
+        {"url": "https://huggingface.co/", "name": "Hugging Face", "description": "AI models, datasets, and spaces platform"},
+        {"url": "https://replicate.com/", "name": "Replicate", "description": "Run open-source AI models via cloud API"},
+        {"url": "https://perplexity.ai/", "name": "Perplexity", "description": "AI-powered answer engine"},
+        {"url": "https://runwayml.com/", "name": "Runway", "description": "Generative AI video and creative tools"},
+    ],
+    "SaaS & Productivity": [
+        {"url": "https://linear.app/", "name": "Linear", "description": "Issue tracking and product planning for software teams"},
+        {"url": "https://notion.so/", "name": "Notion", "description": "All-in-one workspace for notes, docs, and wikis"},
+        {"url": "https://cal.com/", "name": "Cal.com", "description": "Open-source scheduling infrastructure"},
+        {"url": "https://loom.com/", "name": "Loom", "description": "Async video messaging for teams"},
+    ],
+    "Developer Tools": [
+        {"url": "https://vercel.com/", "name": "Vercel", "description": "Frontend cloud platform for web apps"},
+        {"url": "https://supabase.com/", "name": "Supabase", "description": "Open-source Postgres developer platform"},
+        {"url": "https://resend.com/", "name": "Resend", "description": "Email API for developers"},
+        {"url": "https://raycast.com/", "name": "Raycast", "description": "Extensible developer launcher and productivity tool"},
+    ],
+    "Design & Creative": [
+        {"url": "https://figma.com/", "name": "Figma", "description": "Collaborative interface design tool"},
+        {"url": "https://framer.com/", "name": "Framer", "description": "Interactive website design and publishing"},
+        {"url": "https://webflow.com/", "name": "Webflow", "description": "Visual web development platform"},
+        {"url": "https://spline.design/", "name": "Spline", "description": "3D design tool for the web"},
+    ],
+    "SEO & Marketing": [
+        {"url": "https://ahrefs.com/", "name": "Ahrefs", "description": "SEO toolset for backlinks, keywords, and site audits"},
+        {"url": "https://plausible.io/", "name": "Plausible Analytics", "description": "Privacy-friendly lightweight web analytics"},
+        {"url": "https://beehiiv.com/", "name": "beehiiv", "description": "Newsletter publishing and growth platform"},
+        {"url": "https://posthog.com/", "name": "PostHog", "description": "Open-source product analytics and feature flags"},
+    ],
+}
+
+ALL_CATEGORIES = list(DISCOVERY_CATALOG.keys())
+
+
+def _is_valid_candidate_host(raw_url: str) -> tuple[str, str] | None:
+    try:
+        parsed = urlsplit(raw_url)
+        if parsed.scheme not in {"http", "https"}:
+            return None
+        host = (parsed.hostname or "").lower().removeprefix("www.")
+        if not host or "." not in host:
+            return None
+        if host in EXCLUDED_AGGREGATORS or any(
+            host.endswith(f".{ex}") for ex in EXCLUDED_AGGREGATORS
+        ):
+            return None
+        root_url = f"{parsed.scheme}://{parsed.hostname}/"
+        return root_url, host
+    except Exception:
+        return None
+
+
+def _classify_category(domain: str, text: str) -> str:
+    blob = f"{domain} {text}".lower()
+    rules = [
+        ("AI Tools", ("ai", "llm", "gpt", "model", "neural", "copilot", "agent", "ml")),
+        ("Cybersecurity", ("security", "auth", "vpn", "firewall", "encrypt", "pentest", "vulnerability", "cyber")),
+        ("HealthTech & Bio", ("health", "medical", "clinic", "patient", "fitness", "therapy", "biotech", "doctor")),
+        ("EdTech & Learning", ("learn", "course", "tutor", "school", "university", "study", "quiz", "education")),
+        ("Gaming & 3D", ("game", "gaming", "esports", "unity", "unreal", "3d", "arcade", "puzzle")),
+        ("Creator & Media", ("podcast", "video", "audio", "music", "stream", "creator", "youtube", "edit")),
+        ("Climate & Energy", ("climate", "solar", "carbon", "energy", "sustainability", "green", "ev")),
+        ("HR & Recruiting", ("hiring", "recruit", "resume", "job board", "payroll", "talent", "hr")),
+        ("Legal & Compliance", ("legal", "contract", "law", "compliance", "gdpr", "soc2", "privacy")),
+        ("Travel & Local", ("travel", "hotel", "flight", "tour", "booking", "trip", "maps")),
+        ("No-Code & Automation", ("nocode", "no-code", "workflow", "automate", "zapier", "webhook", "bot")),
+        ("Web3 & Crypto", ("crypto", "blockchain", "web3", "wallet", "defi", "token", "solana", "ethereum")),
+        ("Hardware & IoT", ("iot", "robot", "hardware", "sensor", "embedded", "drone", "3d print")),
+        ("Developer Tools", ("api", "sdk", "dev", "code", "deploy", "cloud", "postgres", "git", "cli")),
+        ("Design & Creative", ("design", "figma", "ui", "canvas", "framer", "webflow", "font", "icon")),
+        ("SEO & Marketing", ("seo", "analytics", "marketing", "newsletter", "email", "growth", "crm")),
+        ("E-commerce", ("shop", "store", "cart", "checkout", "ecommerce", "marketplace")),
+        ("Fintech & Payments", ("pay", "stripe", "invoice", "billing", "fintech", "bank", "tax", "accounting")),
+        ("SaaS & Productivity", ("workspace", "notes", "docs", "calendar", "schedule", "task", "project", "team")),
+    ]
+    for category, keywords in rules:
+        if any(k in blob for k in keywords):
+            return category
+    return "Unique / Emerging Niche"
+
+
+def _detect_real_monetization(urls: list[str], combined_text: str) -> tuple[str, str]:
+    """Detect monetization model from real crawled page URLs and extracted page text."""
+    url_blob = " ".join(urls).lower()
+    text_blob = combined_text.lower()
+
+    has_pricing_page = any(p in url_blob for p in ("/pricing", "/plans", "/billing", "/pro"))
+    has_stripe = "stripe" in text_blob or "paddle" in text_blob or "lemonsqueezy" in text_blob
+    has_ads = "adsense" in text_blob or "googlesyndication" in text_blob or "sponsor" in text_blob
+    has_api = "/api" in url_blob or "per token" in text_blob or "usage-based" in text_blob or "api key" in text_blob
+    has_opensource = "open-source" in text_blob or "open source" in text_blob or "self-host" in text_blob
+    has_freemium = "free plan" in text_blob or "start free" in text_blob or "free forever" in text_blob or "free tier" in text_blob
+    has_enterprise = "enterprise" in text_blob or "contact sales" in text_blob or "book a demo" in text_blob
+
+    if has_api and (has_pricing_page or has_stripe):
+        return "API / Usage-Based", "Observed /pricing + API billing signals"
+    if has_opensource:
+        return "Open-Core / Cloud", "Observed open-source + hosted signals"
+    if has_freemium and has_pricing_page:
+        return "Freemium SaaS", "Observed /pricing + free tier signals"
+    if has_enterprise and has_pricing_page:
+        return "B2B Enterprise", "Observed /pricing + enterprise sales signals"
+    if has_ads:
+        return "Ads / Sponsorship", "Observed ad/sponsorship signals"
+    if has_pricing_page or has_stripe:
+        return "SaaS Subscription", "Observed /pricing or payment checkout signals"
+    return "Content / Free Tool", "No direct checkout or pricing page observed"
+
+
+_DOMAIN_AGE_CACHE: dict[str, str] = {}
+_DOMAIN_AGE_INFLIGHT: set[str] = set()
+
+
+def _fetch_rdap_background(domain: str) -> None:
+    try:
+        with httpx.Client(timeout=3.0, follow_redirects=True) as client:
+            resp = client.get(f"https://rdap.org/domain/{domain}")
+            if resp.status_code == 200:
+                events = resp.json().get("events", [])
+                for ev in events:
+                    if ev.get("eventAction") == "registration" and ev.get("eventDate"):
+                        raw = str(ev["eventDate"]).replace("Z", "+00:00")
+                        reg_dt = datetime.fromisoformat(raw)
+                        years = (datetime.now(timezone.utc) - reg_dt).days / 365.25
+                        _DOMAIN_AGE_CACHE[domain] = (
+                            f"{years:.1f} yrs ({reg_dt.year})"
+                            if years >= 1
+                            else f"<1 yr ({reg_dt.year})"
+                        )
+                        return
+    except Exception:
+        pass
+    _DOMAIN_AGE_CACHE[domain] = "Unknown"
+    _DOMAIN_AGE_INFLIGHT.discard(domain)
+
+
+def _lookup_domain_age(domain: str) -> str:
+    """Non-blocking RDAP domain age lookup (instant return, fetches in background)."""
+    if domain in _DOMAIN_AGE_CACHE:
+        return _DOMAIN_AGE_CACHE[domain]
+    if domain not in _DOMAIN_AGE_INFLIGHT:
+        _DOMAIN_AGE_INFLIGHT.add(domain)
+        threading.Thread(
+            target=_fetch_rdap_background, args=(domain,), daemon=True
+        ).start()
+    return "Checking…"
+
+
+def _detect_frameworks_from_pages(text: str, urls: list[str]) -> list[str]:
+    blob = f"{text} {' '.join(urls)}".lower()
+    detected: list[str] = []
+    signatures = [
+        ("Next.js", ("_next/", "nextjs", "next.js")),
+        ("React", ("react", "reactjs")),
+        ("Vue.js", ("vuejs", "nuxt", "__nuxt")),
+        ("Tailwind CSS", ("tailwind",)),
+        ("WordPress", ("wp-content", "wp-includes", "wordpress")),
+        ("Webflow", ("webflow",)),
+        ("Shopify", ("shopify", "myshopify")),
+        ("Stripe", ("stripe.com", "js.stripe")),
+        ("Cloudflare", ("cloudflare",)),
+        ("Google Analytics", ("googletagmanager", "gtag", "google-analytics")),
+    ]
+    for name, needles in signatures:
+        if any(n in blob for n in needles):
+            detected.append(name)
+    return detected
+
+
+_TRANCO_CACHE: dict[str, tuple[int | None, str]] = {}
+_TRANCO_INFLIGHT: set[str] = set()
+
+
+def _fetch_tranco_background(domain: str) -> None:
+    try:
+        with httpx.Client(timeout=4.0, follow_redirects=True) as client:
+            resp = client.get(f"https://tranco-list.eu/api/ranks/domain/{domain}")
+            if resp.status_code == 200:
+                ranks = resp.json().get("ranks", [])
+                if ranks and isinstance(ranks[0].get("rank"), int):
+                    rank_val = ranks[0]["rank"]
+                    # Logarithmic authority mapping from real global Tranco Top 1M rank
+                    if rank_val <= 1000:
+                        auth = 96
+                    elif rank_val <= 10000:
+                        auth = 92 - int((rank_val - 1000) / 1500)
+                    elif rank_val <= 100000:
+                        auth = 82 - int((rank_val - 10000) / 5000)
+                    elif rank_val <= 500000:
+                        auth = 62 - int((rank_val - 100000) / 22000)
+                    else:
+                        auth = 42 - int((rank_val - 500000) / 40000)
+                    _TRANCO_CACHE[domain] = (max(20, min(99, auth)), f"#{rank_val:,} Global (Tranco)")
+                    _TRANCO_INFLIGHT.discard(domain)
+                    return
+    except Exception:
+        pass
+    _TRANCO_CACHE[domain] = (None, "Not in Top 1M")
+    _TRANCO_INFLIGHT.discard(domain)
+
+
+def _lookup_tranco_rank(domain: str) -> tuple[int | None, str]:
+    """Non-blocking real global Tranco Top 1M rank lookup (100% verifiable)."""
+    if domain in _TRANCO_CACHE:
+        return _TRANCO_CACHE[domain]
+    if domain not in _TRANCO_INFLIGHT:
+        _TRANCO_INFLIGHT.add(domain)
+        threading.Thread(
+            target=_fetch_tranco_background, args=(domain,), daemon=True
+        ).start()
+    return (None, "Checking Tranco…")
+
+
+def _compute_seo_score_from_pages(pages: list[Page]) -> int | None:
+    ok_pages = [p for p in pages if (p.title or "").strip() or (p.content or "").strip()]
+    if not ok_pages:
+        return None
+    total = len(ok_pages)
+    with_title = sum(1 for p in ok_pages if (p.title or "").strip())
+    with_desc = sum(1 for p in ok_pages if (p.meta_description or "").strip())
+    with_content = sum(1 for p in ok_pages if len((p.content or "").strip()) >= 120)
+    score = int(
+        (with_title / total) * 35
+        + (with_desc / total) * 35
+        + (with_content / total) * 30
+    )
+    return max(30, min(98, score))
+
+
+def _estimate_da_and_rank(seo_score: float | None, tech_count: int, feature_count: int) -> tuple[int, str]:
+    base = int(seo_score) if seo_score is not None else 55
+    da = max(18, min(96, int(base * 0.72 + min(tech_count * 4, 16) + min(feature_count * 3, 12))))
+    if da >= 75:
+        rank = "Top 10 (High Authority)"
+    elif da >= 55:
+        rank = "Page 1–2 (Strong)"
+    elif da >= 40:
+        rank = "Page 2–3 (Growing)"
+    else:
+        rank = "Emerging"
+    return da, rank
+
+
+_DISCOVERY_PAGE = 1
+
+
+def _fetch_live_internet_candidates(limit: int = 35) -> list[dict[str, str]]:
+    """Infinite paginated multi-source discovery across GitHub, Hacker News (Show/Top/New), and Product Hunt."""
+    global _DISCOVERY_PAGE
+    page_num = _DISCOVERY_PAGE
+    _DISCOVERY_PAGE = (_DISCOVERY_PAGE % 15) + 1
+
+    discovered: list[dict[str, str]] = []
+    seen_hosts: set[str] = set()
+
+    def add_candidate(raw_url: str, name: str, desc_text: str) -> None:
+        valid = _is_valid_candidate_host(raw_url)
+        if not valid:
+            return
+        root_url, host = valid
+        if host in seen_hosts:
+            return
+        seen_hosts.add(host)
+        discovered.append(
+            {
+                "url": root_url,
+                "name": name[:80] if name else host,
+                "description": desc_text[:240],
+            }
+        )
+
+    gh_headers = {"Accept": "application/vnd.github+json", "User-Agent": "GetIdea-2027-Bot"}
+
+    with httpx.Client(timeout=8.0, follow_redirects=True) as client:
+        # Source 1: Paginated Open Global GitHub Discovery across ALL categories (pages 1..15)
+        gh_queries = [
+            "created:>2025-01-01+stars:>100",
+            "created:>2025-06-01+stars:>50",
+            "created:>2026-01-01+stars:>30",
+        ]
+        for q in gh_queries:
+            try:
+                gh = client.get(
+                    f"https://api.github.com/search/repositories?q={q}&sort=stars&per_page=15&page={page_num}",
+                    headers=gh_headers,
+                )
+                if gh.status_code == 200:
+                    for repo in gh.json().get("items", []):
+                        homepage = repo.get("homepage")
+                        if (
+                            isinstance(homepage, str)
+                            and homepage.startswith("http")
+                            and "github.io" not in homepage.lower()
+                        ):
+                            add_candidate(
+                                homepage,
+                                str(repo.get("name") or ""),
+                                f"GitHub product ({repo.get('stargazers_count', 0)}★): {repo.get('description') or ''}",
+                            )
+            except Exception as exc:
+                logger.warning("GitHub paginated discovery skipped (%s): %s", q, exc)
+
+        # Source 2: Hacker News Top + Show HN (paginated offset)
+        try:
+            feed = "showstories.json" if page_num % 2 == 1 else "topstories.json"
+            resp = client.get(f"https://hacker-news.firebaseio.com/v0/{feed}")
+            if resp.status_code == 200:
+                offset = ((page_num - 1) * 20) % 200
+                for sid in resp.json()[offset : offset + 30]:
+                    item_resp = client.get(f"https://hacker-news.firebaseio.com/v0/item/{sid}.json")
+                    if item_resp.status_code != 200:
+                        continue
+                    item = item_resp.json() or {}
+                    if int(item.get("score") or 0) < 25:
+                        continue
+                    raw_url = item.get("url")
+                    title = str(item.get("title") or "").replace("Show HN:", "").strip()
+                    if isinstance(raw_url, str) and "github.io" not in raw_url.lower():
+                        add_candidate(raw_url, title, f"Trending HN ({item.get('score')} pts): {title}")
+                    if len(discovered) >= 35:
+                        break
+        except Exception as exc:
+            logger.warning("Hacker News discovery skipped: %s", exc)
+
+        # Source 3: Product Hunt Live RSS (today's new launches)
+        try:
+            ph = client.get("https://www.producthunt.com/feed")
+            if ph.status_code == 200:
+                links = re.findall(r"<link[^>]+href=\"(https?://[^\"]+)\"", ph.text)
+                for link in links[:15]:
+                    add_candidate(link, "", "New Product Hunt launch")
+        except Exception as exc:
+            logger.warning("Product Hunt discovery skipped: %s", exc)
+
+    return discovered
+
+
+class AutoDiscoveryEngine:
+    """24/7 autonomous engine with disk persistence, multi-source internet search, and once-only crawling."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        self.enabled: bool = False
+        self.owner_user_id: int | None = None
+        self.interval_minutes: int = 2
+        self.selected_categories: list[str] = list(ALL_CATEGORIES)
+        self.custom_urls: list[str] = []
+        self.last_run_at: datetime | None = None
+        self.next_run_at: datetime | None = None
+        self.total_discovered: int = 0
+        self.recent_log: list[dict[str, Any]] = []
+
+        self._load_state()
+
+    def _save_state(self) -> None:
+        try:
+            payload = {
+                "enabled": self.enabled,
+                "owner_user_id": self.owner_user_id,
+                "interval_minutes": self.interval_minutes,
+                "selected_categories": self.selected_categories,
+                "custom_urls": self.custom_urls,
+                "last_run_at": self.last_run_at.isoformat() if self.last_run_at else None,
+                "total_discovered": self.total_discovered,
+                "recent_log": self.recent_log[:25],
+            }
+            STATE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.warning("Could not persist auto-discovery state: %s", exc)
+
+    def _load_state(self) -> None:
+        if not STATE_FILE.exists():
+            return
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            self.enabled = bool(data.get("enabled", False))
+            uid = data.get("owner_user_id")
+            self.owner_user_id = int(uid) if isinstance(uid, int) else None
+            self.interval_minutes = max(1, min(1440, int(data.get("interval_minutes", 2))))
+            cats = data.get("selected_categories")
+            if isinstance(cats, list) and cats:
+                self.selected_categories = [c for c in cats if c in DISCOVERY_CATALOG] or list(ALL_CATEGORIES)
+            urls = data.get("custom_urls")
+            if isinstance(urls, list):
+                self.custom_urls = [str(u) for u in urls if str(u).strip()][:50]
+            self.total_discovered = int(data.get("total_discovered", 0))
+            log_items = data.get("recent_log")
+            if isinstance(log_items, list):
+                self.recent_log = log_items[:25]
+            if self.enabled and self.owner_user_id is not None:
+                self.next_run_at = datetime.now(timezone.utc) + timedelta(seconds=15)
+        except Exception as exc:
+            logger.warning("Could not load persisted auto-discovery state: %s", exc)
+
+    def start_thread(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._loop,
+            name="get-idea-auto-discovery",
+            daemon=True,
+        )
+        self._thread.start()
+        logger.info("24/7 Auto-Discovery background thread started (enabled=%s).", self.enabled)
+
+    def stop_thread(self) -> None:
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+
+    def _append_log(self, status: str, message: str, domain: str | None = None) -> None:
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "status": status,
+            "domain": domain,
+            "message": message,
+        }
+        self.recent_log.insert(0, entry)
+        self.recent_log = self.recent_log[:25]
+
+    def _candidate_pool(self) -> list[dict[str, str]]:
+        candidates: list[dict[str, str]] = []
+        for raw_url in self.custom_urls:
+            clean = raw_url.strip()
+            if clean:
+                candidates.append(
+                    {"url": clean, "name": "", "description": "Custom auto-discovery seed"}
+                )
+        candidates.extend(_fetch_live_internet_candidates(limit=20))
+        for cat in self.selected_categories:
+            for item in DISCOVERY_CATALOG.get(cat, []):
+                candidates.append(item)
+        return candidates
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": self.enabled,
+                "interval_minutes": self.interval_minutes,
+                "selected_categories": list(self.selected_categories),
+                "available_categories": ALL_CATEGORIES,
+                "custom_urls": list(self.custom_urls),
+                "last_run_at": self.last_run_at.isoformat() if self.last_run_at else None,
+                "next_run_at": self.next_run_at.isoformat() if self.next_run_at else None,
+                "total_discovered": self.total_discovered,
+                "recent_log": list(self.recent_log),
+            }
+
+    def update_config(
+        self,
+        *,
+        user_id: int,
+        enabled: bool | None = None,
+        interval_minutes: int | None = None,
+        selected_categories: list[str] | None = None,
+        custom_urls: list[str] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self.owner_user_id = user_id
+            if enabled is not None:
+                self.enabled = enabled
+                if enabled:
+                    self.next_run_at = datetime.now(timezone.utc)
+                    self._append_log("info", "24/7 Autonomous Loop started — discovering & crawling automatically.")
+                else:
+                    self.next_run_at = None
+                    self._append_log("info", "24/7 Auto-Discovery paused.")
+            if interval_minutes is not None:
+                self.interval_minutes = max(1, min(1440, interval_minutes))
+                if self.enabled:
+                    self.next_run_at = datetime.now(timezone.utc) + timedelta(
+                        minutes=self.interval_minutes
+                    )
+            if selected_categories is not None:
+                valid = [c for c in selected_categories if c in DISCOVERY_CATALOG]
+                self.selected_categories = valid or list(ALL_CATEGORIES)
+            if custom_urls is not None:
+                self.custom_urls = [u.strip() for u in custom_urls if u.strip()][:50]
+            self._save_state()
+        return self.get_status()
+
+    def run_cycle(self, user_id: int | None = None) -> dict[str, Any]:
+        with self._lock:
+            target_user_id = user_id or self.owner_user_id
+            if target_user_id is None:
+                return {"queued": False, "message": "No active user configured for auto-discovery."}
+            self.owner_user_id = target_user_id
+
+        db: Session = SessionLocal()
+        try:
+            sites_with_jobs = select(AnalysisJob.website_id).distinct()
+            pending_site = db.scalar(
+                select(Website).where(
+                    Website.owner_user_id == target_user_id,
+                    Website.status == "discovered",
+                    Website.id.notin_(sites_with_jobs),
+                )
+            )
+            if pending_site is not None:
+                job_result = start_job(db, pending_site.id, "full")
+                job_id = job_result["job"]["id"]
+                with self._lock:
+                    self.last_run_at = datetime.now(timezone.utc)
+                    if self.enabled:
+                        self.next_run_at = self.last_run_at + timedelta(
+                            minutes=self.interval_minutes
+                        )
+                    self._append_log(
+                        "success",
+                        f"Started full crawl + analysis for pending site {pending_site.domain} (Job #{job_id}).",
+                        domain=pending_site.domain,
+                    )
+                    self._save_state()
+                return {
+                    "queued": True,
+                    "website_id": pending_site.id,
+                    "domain": pending_site.domain,
+                    "job_id": job_id,
+                    "message": f"Started full crawl + analysis for {pending_site.domain}.",
+                }
+
+            candidates = self._candidate_pool()
+            if not candidates:
+                with self._lock:
+                    self._append_log("warning", "No candidate websites found in this cycle.")
+                    self._save_state()
+                return {"queued": False, "message": "No candidate websites available."}
+
+            existing_domains = set(
+                db.scalars(
+                    select(Website.domain).where(Website.owner_user_id == target_user_id)
+                ).all()
+            )
+
+            chosen: dict[str, str] | None = None
+            normalized_url = ""
+            domain = ""
+
+            for item in candidates:
+                try:
+                    norm, dom = normalize_website_url(item["url"])
+                except ValueError:
+                    continue
+                if dom not in existing_domains:
+                    chosen = item
+                    normalized_url = norm
+                    domain = dom
+                    break
+
+            if chosen is None:
+                with self._lock:
+                    self.last_run_at = datetime.now(timezone.utc)
+                    if self.enabled:
+                        self.next_run_at = self.last_run_at + timedelta(
+                            minutes=self.interval_minutes
+                        )
+                    self._append_log("info", "All discovered sites are already crawled once.")
+                    self._save_state()
+                return {
+                    "queued": False,
+                    "message": "All discovered sites are already crawled once. Next cycle will check for new launches.",
+                }
+
+            website = Website(
+                owner_user_id=target_user_id,
+                url=normalized_url,
+                domain=domain,
+                name=chosen.get("name") or domain,
+                description=chosen.get("description") or None,
+                status="discovered",
+            )
+            db.add(website)
+            db.commit()
+            db.refresh(website)
+
+            job_result = start_job(db, website.id, "full")
+            job_id = job_result["job"]["id"]
+
+            with self._lock:
+                self.last_run_at = datetime.now(timezone.utc)
+                if self.enabled:
+                    self.next_run_at = self.last_run_at + timedelta(
+                        minutes=self.interval_minutes
+                    )
+                self.total_discovered += 1
+                self._append_log(
+                    "success",
+                    f"Auto-discovered {domain} from internet & started full crawl + analysis (Job #{job_id}).",
+                    domain=domain,
+                )
+                self._save_state()
+
+            return {
+                "queued": True,
+                "website_id": website.id,
+                "domain": domain,
+                "job_id": job_id,
+                "message": f"Discovered {domain} and queued full crawl + analysis.",
+            }
+        except Exception as exc:
+            logger.exception("Auto-discovery cycle failed: %s", exc)
+            with self._lock:
+                self._append_log("error", f"Discovery cycle failed: {exc}")
+                self._save_state()
+            return {"queued": False, "message": str(exc)}
+        finally:
+            db.close()
+
+    def get_market_insights(self, user_id: int) -> dict[str, Any]:
+        """Aggregate crawled & analyzed sites using real crawled Page content for monetization & tech signals."""
+        db: Session = SessionLocal()
+        try:
+            websites = db.scalars(
+                select(Website)
+                .where(Website.owner_user_id == user_id)
+                .order_by(desc(Website.created_at))
+            ).all()
+
+            cat_counter: Counter[str] = Counter()
+            mon_counter: Counter[str] = Counter()
+            fw_counter: Counter[str] = Counter()
+            site_rows: list[dict[str, Any]] = []
+
+            for w in websites:
+                latest_analysis = db.scalar(
+                    select(Analysis)
+                    .where(Analysis.website_id == w.id)
+                    .order_by(desc(Analysis.version))
+                )
+                findings = (
+                    latest_analysis.findings
+                    if latest_analysis and isinstance(latest_analysis.findings, dict)
+                    else {}
+                )
+
+                # Inspect real crawled pages for pricing / payment / category signals
+                crawled_pages = db.scalars(
+                    select(Page).where(Page.website_id == w.id).limit(25)
+                ).all()
+                page_urls = [p.url for p in crawled_pages]
+                page_text_sample = " ".join(
+                    filter(
+                        None,
+                        [
+                            w.name or "",
+                            w.description or "",
+                            latest_analysis.summary if latest_analysis else "",
+                            *[p.title or "" for p in crawled_pages[:10]],
+                            *[p.meta_description or "" for p in crawled_pages[:10]],
+                            *[(p.content or "")[:400] for p in crawled_pages[:5]],
+                        ],
+                    )
+                )
+
+                # Read real technologies & features from DB tables, with page-content fallback
+                db_techs = get_website_technologies(db, w.id)
+                frameworks: list[str] = [t["name"] for t in db_techs if t.get("name")]
+                if not frameworks and crawled_pages:
+                    frameworks = _detect_frameworks_from_pages(page_text_sample, page_urls)
+                db_features = get_website_features(db, w.id)
+                feature_count = len(db_features)
+
+                seo_obj = findings.get("seo") if isinstance(findings.get("seo"), dict) else {}
+                seo_summary = seo_obj.get("summary") if isinstance(seo_obj.get("summary"), dict) else {}
+                seo_score = (
+                    seo_obj.get("seo_health_score")
+                    or seo_summary.get("seo_health_score")
+                    or findings.get("seo_health_score")
+                )
+                if not isinstance(seo_score, (int, float)):
+                    seo_score = _compute_seo_score_from_pages(crawled_pages)
+
+                is_analyzed = latest_analysis is not None or len(crawled_pages) > 0
+                category = _classify_category(w.domain, page_text_sample)
+                domain_age = _lookup_domain_age(w.domain) if is_analyzed else "Pending"
+                if is_analyzed:
+                    monetization, _evidence = _detect_real_monetization(page_urls, page_text_sample)
+                    est_da, search_rank = _lookup_tranco_rank(w.domain)
+                    mon_counter[monetization] += 1
+                    seo_gap = max(0, 95 - int(seo_score or 70))
+                    opp_score = min(98, max(20, int(seo_gap * 0.9 + (20 if monetization != "Content / Free Tool" else 5))))
+                else:
+                    monetization = "Pending"
+                    est_da = None
+                    search_rank = "Pending analysis"
+                    opp_score = None
+
+                cat_counter[category] += 1
+                for fw in frameworks:
+                    fw_counter[fw] += 1
+
+                live_snippets: list[str] = []
+                for p in crawled_pages[:6]:
+                    if p.title and p.title.strip():
+                        live_snippets.append(p.title.strip()[:90])
+                    if p.meta_description and p.meta_description.strip():
+                        live_snippets.append(p.meta_description.strip()[:110])
+                    if p.content and p.content.strip():
+                        snippet = " ".join(p.content.split()[:18])
+                        if snippet:
+                            live_snippets.append(snippet[:110])
+
+                site_rows.append(
+                    {
+                        "website_id": w.id,
+                        "domain": w.domain,
+                        "name": w.name or w.domain,
+                        "status": w.status,
+                        "category": category,
+                        "monetization": monetization,
+                        "frameworks": frameworks[:4],
+                        "domain_age": domain_age,
+                        "seo_score": round(seo_score) if seo_score is not None else None,
+                        "est_da": est_da,
+                        "search_rank": search_rank,
+                        "opportunity_score": opp_score,
+                        "recent_pages": page_urls[:6],
+                        "live_snippets": live_snippets[:8],
+                    }
+                )
+
+            by_category = [{"name": k, "count": v} for k, v in cat_counter.most_common()]
+            most_popular = by_category[0] if by_category else None
+            least_crowded = by_category[-1] if len(by_category) > 1 else most_popular
+            unique_ideas = [
+                s for s in site_rows if cat_counter[s["category"]] == 1
+            ][:5]
+            top_opportunities = sorted(
+                [s for s in site_rows if s["opportunity_score"] is not None],
+                key=lambda x: x["opportunity_score"],
+                reverse=True,
+            )[:5]
+
+            return {
+                "total_sites": len(site_rows),
+                "most_popular_category": most_popular,
+                "least_crowded_category": least_crowded,
+                "unique_ideas": unique_ideas,
+                "top_opportunities": top_opportunities,
+                "by_category": by_category,
+                "by_monetization": [{"name": k, "count": v} for k, v in mon_counter.most_common()],
+                "by_framework": [{"name": k, "count": v} for k, v in fw_counter.most_common(12)],
+                "sites": site_rows,
+            }
+        finally:
+            db.close()
+
+    def _has_active_job(self, user_id: int) -> bool:
+        db = SessionLocal()
+        try:
+            active = db.scalar(
+                select(AnalysisJob.id)
+                .join(Website, Website.id == AnalysisJob.website_id)
+                .where(
+                    Website.owner_user_id == user_id,
+                    AnalysisJob.status.in_(["queued", "running"]),
+                )
+            )
+            return active is not None
+        finally:
+            db.close()
+
+    def _loop(self) -> None:
+        """Non-stop back-to-back loop: as soon as one site finishes, immediately start the next."""
+        while not self._stop_event.wait(timeout=5.0):
+            with self._lock:
+                enabled = self.enabled
+                uid = self.owner_user_id
+            if not enabled or uid is None:
+                continue
+            if not self._has_active_job(uid):
+                self.run_cycle(user_id=uid)
+
+
+auto_discovery_engine = AutoDiscoveryEngine()

@@ -1,0 +1,167 @@
+{
+  "enabled": true,
+  "owner_user_id": 1,
+  "interval_minutes": 2,
+  "selected_categories": [
+    "AI Tools",
+    "SaaS & Productivity",
+    "Developer Tools",
+    "Design & Creative",
+    "SEO & Marketing"
+  ],
+  "custom_urls": [],
+  "last_run_at": "2026-12-25T14:12:59.856734+00:00",
+  "total_discovered": 80,
+  "recent_log": [
+    {
+      "timestamp": "2026-12-25T14:12:59.856762+00:00",
+      "status": "success",
+      "domain": "rtk-ai.app",
+      "message": "Auto-discovered rtk-ai.app from internet & started full crawl + analysis (Job #97)."
+    },
+    {
+      "timestamp": "2026-12-25T14:08:26.255510+00:00",
+      "status": "success",
+      "domain": "t3.codes",
+      "message": "Auto-discovered t3.codes from internet & started full crawl + analysis (Job #96)."
+    },
+    {
+      "timestamp": "2026-12-25T13:57:43.871486+00:00",
+      "status": "success",
+      "domain": "open-design.ai",
+      "message": "Auto-discovered open-design.ai from internet & started full crawl + analysis (Job #95)."
+    },
+    {
+      "timestamp": "2026-12-25T13:57:29.941904+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    },
+    {
+      "timestamp": "2026-12-25T13:50:46.873980+00:00",
+      "status": "success",
+      "domain": "archify.si",
+      "message": "Auto-discovered archify.si from internet & started full crawl + analysis (Job #94)."
+    },
+    {
+      "timestamp": "2026-12-25T13:50:32.508625+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    },
+    {
+      "timestamp": "2026-12-25T13:31:40.722024+00:00",
+      "status": "success",
+      "domain": "paperclip.ing",
+      "message": "Auto-discovered paperclip.ing from internet & started full crawl + analysis (Job #93)."
+    },
+    {
+      "timestamp": "2026-12-25T13:31:25.644333+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    },
+    {
+      "timestamp": "2026-12-25T13:24:09.048060+00:00",
+      "status": "success",
+      "domain": "pixelart.studio",
+      "message": "Auto-discovered pixelart.studio from internet & started full crawl + analysis (Job #92)."
+    },
+    {
+      "timestamp": "2026-12-25T13:20:23.399766+00:00",
+      "status": "success",
+      "domain": "skills.addy.ie",
+      "message": "Auto-discovered skills.addy.ie from internet & started full crawl + analysis (Job #91)."
+    },
+    {
+      "timestamp": "2026-12-25T13:14:48.293212+00:00",
+      "status": "success",
+      "domain": "agent-reach.ai",
+      "message": "Auto-discovered agent-reach.ai from internet & started full crawl + analysis (Job #90)."
+    },
+    {
+      "timestamp": "2026-12-25T13:14:13.765041+00:00",
+      "status": "success",
+      "domain": "code.claude.com",
+      "message": "Auto-discovered code.claude.com from internet & started full crawl + analysis (Job #89)."
+    },
+    {
+      "timestamp": "2026-12-25T13:13:29.668272+00:00",
+      "status": "success",
+      "domain": "tasteskill.dev",
+      "message": "Auto-discovered tasteskill.dev from internet & started full crawl + analysis (Job #88)."
+    },
+    {
+      "timestamp": "2026-12-25T13:09:56.539220+00:00",
+      "status": "success",
+      "domain": "ccswitch.io",
+      "message": "Auto-discovered ccswitch.io from internet & started full crawl + analysis (Job #87)."
+    },
+    {
+      "timestamp": "2026-12-25T13:09:24.913257+00:00",
+      "status": "success",
+      "domain": "uupm.cc",
+      "message": "Auto-discovered uupm.cc from internet & started full crawl + analysis (Job #86)."
+    },
+    {
+      "timestamp": "2026-12-25T13:02:50.866482+00:00",
+      "status": "success",
+      "domain": "opencode.ai",
+      "message": "Auto-discovered opencode.ai from internet & started full crawl + analysis (Job #85)."
+    },
+    {
+      "timestamp": "2026-12-25T13:02:22.038893+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    },
+    {
+      "timestamp": "2026-12-25T13:02:13.966177+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    },
+    {
+      "timestamp": "2026-12-25T13:01:56.229705+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    },
+    {
+      "timestamp": "2026-12-25T13:01:38.400994+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    },
+    {
+      "timestamp": "2026-12-25T13:01:21.671624+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    },
+    {
+      "timestamp": "2026-12-25T13:01:13.609205+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    },
+    {
+      "timestamp": "2026-12-25T13:01:05.183983+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    },
+    {
+      "timestamp": "2026-12-25T13:00:46.894367+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    },
+    {
+      "timestamp": "2026-12-25T13:00:27.420274+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    }
+  ]
+}
