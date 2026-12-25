@@ -53,16 +53,10 @@ app.add_middleware(
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=list(
-        {
-            settings.FRONTEND_ORIGIN,
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-        }
-    ),
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["Content-Type", "X-CSRF-Token"],
+    allow_headers=["*"],
 )
 
 

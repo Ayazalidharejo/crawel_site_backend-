@@ -1,3 +1,4 @@
+import json
 from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -25,7 +26,9 @@ class Settings(BaseSettings):
     SESSION_COOKIE_NAME: str = "getidea_session"
     SESSION_COOKIE_SAME_SITE: str = "lax"
     SESSION_COOKIE_SECURE: bool = False
-    FRONTEND_ORIGIN: str = "http://localhost:3000"
+    FRONTEND_ORIGIN: str = (
+        "https://crawel-site.vercel.app,http://localhost:3000,http://127.0.0.1:3000"
+    )
     AUTH_RATE_LIMIT_ATTEMPTS: int = 10
     AUTH_RATE_LIMIT_WINDOW_SECONDS: int = 900
     OPENAI_API_KEY: str = ""
@@ -37,6 +40,31 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @property
+    def cors_origins(self) -> list[str]:
+        raw = (self.FRONTEND_ORIGIN or "").strip()
+        parsed: list[str] = []
+        if raw.startswith("["):
+            try:
+                items = json.loads(raw)
+                if isinstance(items, list):
+                    parsed = [str(x).strip().rstrip("/") for x in items if str(x).strip()]
+            except Exception:
+                parsed = []
+        if not parsed and raw:
+            parsed = [part.strip().rstrip("/") for part in raw.split(",") if part.strip()]
+
+        defaults = [
+            "https://crawel-site.vercel.app",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ]
+        seen: list[str] = []
+        for origin in [*parsed, *defaults]:
+            if origin and origin not in seen:
+                seen.append(origin)
+        return seen
 
 
 @lru_cache

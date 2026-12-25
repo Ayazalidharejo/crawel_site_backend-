@@ -10,9 +10,87 @@
     "SEO & Marketing"
   ],
   "custom_urls": [],
-  "last_run_at": "2026-12-25T14:12:59.856734+00:00",
-  "total_discovered": 80,
+  "last_run_at": "2026-12-25T15:21:17.882787+00:00",
+  "total_discovered": 90,
   "recent_log": [
+    {
+      "timestamp": "2026-12-25T15:21:17.882804+00:00",
+      "status": "success",
+      "domain": "agent-browser.dev",
+      "message": "Auto-discovered agent-browser.dev from internet & started full crawl + analysis (Job #107)."
+    },
+    {
+      "timestamp": "2026-12-25T15:20:40.692259+00:00",
+      "status": "success",
+      "domain": "voicebox.sh",
+      "message": "Auto-discovered voicebox.sh from internet & started full crawl + analysis (Job #106)."
+    },
+    {
+      "timestamp": "2026-12-25T15:16:43.538424+00:00",
+      "status": "success",
+      "domain": "omo.dev",
+      "message": "Auto-discovered omo.dev from internet & started full crawl + analysis (Job #105)."
+    },
+    {
+      "timestamp": "2026-12-25T15:12:02.406600+00:00",
+      "status": "success",
+      "domain": "strix.ai",
+      "message": "Auto-discovered strix.ai from internet & started full crawl + analysis (Job #104)."
+    },
+    {
+      "timestamp": "2026-12-25T15:09:53.378262+00:00",
+      "status": "success",
+      "domain": "openmontage.video",
+      "message": "Auto-discovered openmontage.video from internet & started full crawl + analysis (Job #103)."
+    },
+    {
+      "timestamp": "2026-12-25T15:05:00.766316+00:00",
+      "status": "success",
+      "domain": "cognitum.one",
+      "message": "Auto-discovered cognitum.one from internet & started full crawl + analysis (Job #102)."
+    },
+    {
+      "timestamp": "2026-12-25T14:58:36.008026+00:00",
+      "status": "success",
+      "domain": "omniroute.online",
+      "message": "Auto-discovered omniroute.online from internet & started full crawl + analysis (Job #101)."
+    },
+    {
+      "timestamp": "2026-12-25T14:58:19.058058+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    },
+    {
+      "timestamp": "2026-12-25T14:56:34.258844+00:00",
+      "status": "success",
+      "domain": "understand-anything.com",
+      "message": "Auto-discovered understand-anything.com from internet & started full crawl + analysis (Job #100)."
+    },
+    {
+      "timestamp": "2026-12-25T14:56:20.465272+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    },
+    {
+      "timestamp": "2026-12-25T14:55:37.386255+00:00",
+      "status": "info",
+      "domain": null,
+      "message": "All discovered sites are already crawled once."
+    },
+    {
+      "timestamp": "2026-12-25T14:52:47.537066+00:00",
+      "status": "success",
+      "domain": "usehallmark.com",
+      "message": "Auto-discovered usehallmark.com from internet & started full crawl + analysis (Job #99)."
+    },
+    {
+      "timestamp": "2026-12-25T14:47:50.247423+00:00",
+      "status": "success",
+      "domain": "docs.headroomlabs.ai",
+      "message": "Auto-discovered docs.headroomlabs.ai from internet & started full crawl + analysis (Job #98)."
+    },
     {
       "timestamp": "2026-12-25T14:12:59.856762+00:00",
       "status": "success",
@@ -84,84 +162,6 @@
       "status": "success",
       "domain": "code.claude.com",
       "message": "Auto-discovered code.claude.com from internet & started full crawl + analysis (Job #89)."
-    },
-    {
-      "timestamp": "2026-12-25T13:13:29.668272+00:00",
-      "status": "success",
-      "domain": "tasteskill.dev",
-      "message": "Auto-discovered tasteskill.dev from internet & started full crawl + analysis (Job #88)."
-    },
-    {
-      "timestamp": "2026-12-25T13:09:56.539220+00:00",
-      "status": "success",
-      "domain": "ccswitch.io",
-      "message": "Auto-discovered ccswitch.io from internet & started full crawl + analysis (Job #87)."
-    },
-    {
-      "timestamp": "2026-12-25T13:09:24.913257+00:00",
-      "status": "success",
-      "domain": "uupm.cc",
-      "message": "Auto-discovered uupm.cc from internet & started full crawl + analysis (Job #86)."
-    },
-    {
-      "timestamp": "2026-12-25T13:02:50.866482+00:00",
-      "status": "success",
-      "domain": "opencode.ai",
-      "message": "Auto-discovered opencode.ai from internet & started full crawl + analysis (Job #85)."
-    },
-    {
-      "timestamp": "2026-12-25T13:02:22.038893+00:00",
-      "status": "info",
-      "domain": null,
-      "message": "All discovered sites are already crawled once."
-    },
-    {
-      "timestamp": "2026-12-25T13:02:13.966177+00:00",
-      "status": "info",
-      "domain": null,
-      "message": "All discovered sites are already crawled once."
-    },
-    {
-      "timestamp": "2026-12-25T13:01:56.229705+00:00",
-      "status": "info",
-      "domain": null,
-      "message": "All discovered sites are already crawled once."
-    },
-    {
-      "timestamp": "2026-12-25T13:01:38.400994+00:00",
-      "status": "info",
-      "domain": null,
-      "message": "All discovered sites are already crawled once."
-    },
-    {
-      "timestamp": "2026-12-25T13:01:21.671624+00:00",
-      "status": "info",
-      "domain": null,
-      "message": "All discovered sites are already crawled once."
-    },
-    {
-      "timestamp": "2026-12-25T13:01:13.609205+00:00",
-      "status": "info",
-      "domain": null,
-      "message": "All discovered sites are already crawled once."
-    },
-    {
-      "timestamp": "2026-12-25T13:01:05.183983+00:00",
-      "status": "info",
-      "domain": null,
-      "message": "All discovered sites are already crawled once."
-    },
-    {
-      "timestamp": "2026-12-25T13:00:46.894367+00:00",
-      "status": "info",
-      "domain": null,
-      "message": "All discovered sites are already crawled once."
-    },
-    {
-      "timestamp": "2026-12-25T13:00:27.420274+00:00",
-      "status": "info",
-      "domain": null,
-      "message": "All discovered sites are already crawled once."
     }
   ]
 }
