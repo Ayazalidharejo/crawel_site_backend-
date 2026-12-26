@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 STATE_FILE = Path(__file__).resolve().parents[2] / "auto_discovery_state.json"
 DOMAIN_AGE_CACHE_FILE = Path(__file__).resolve().parents[2] / "domain_age_cache.json"
 TRANCO_CACHE_FILE = Path(__file__).resolve().parents[2] / "tranco_cache.json"
+TECH_CACHE_FILE = Path(__file__).resolve().parents[2] / "tech_cache.json"
 
 # Bounded thread pool so 500+ sites never spawn 500+ simultaneous background threads
 _ENRICHMENT_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="enrichment")
@@ -205,12 +206,24 @@ def _save_domain_age_cache() -> None:
 _load_domain_age_cache()
 
 
+def _root_domain(domain: str) -> str:
+    """Strip subdomains (e.g. en.cppreference.com -> cppreference.com) for RDAP/SSL age lookup."""
+    parts = [p for p in domain.lower().strip().split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    # Keep 3-part ccSLDs like .co.uk, .com.au, .org.uk
+    if parts[-2] in ("co", "com", "org", "net", "gov", "edu", "ac") and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
 def _fetch_rdap_background(domain: str) -> None:
     label = "Unknown"
+    lookup_domain = _root_domain(domain)
     try:
         with httpx.Client(timeout=4.0, follow_redirects=True) as client:
             try:
-                resp = client.get(f"https://rdap.org/domain/{domain}")
+                resp = client.get(f"https://rdap.org/domain/{lookup_domain}")
                 if resp.status_code == 200:
                     events = resp.json().get("events", [])
                     for ev in events:
@@ -230,7 +243,7 @@ def _fetch_rdap_background(domain: str) -> None:
             if label == "Unknown":
                 try:
                     wb = client.get(
-                        f"https://web.archive.org/cdx/search/cdx?url={domain}&output=json&limit=1&fl=timestamp"
+                        f"https://web.archive.org/cdx/search/cdx?url={lookup_domain}&output=json&limit=1&fl=timestamp"
                     )
                     if wb.status_code == 200:
                         rows = wb.json()
@@ -238,6 +251,32 @@ def _fetch_rdap_background(domain: str) -> None:
                             ts = str(rows[1][0])
                             if len(ts) >= 8 and ts[:8].isdigit():
                                 reg_dt = datetime.strptime(ts[:8], "%Y%m%d").replace(
+                                    tzinfo=timezone.utc
+                                )
+                                years = (datetime.now(timezone.utc) - reg_dt).days / 365.25
+                                label = (
+                                    f"{years:.1f} yrs ({reg_dt.year})"
+                                    if years >= 1
+                                    else f"<1 yr ({reg_dt.year})"
+                                )
+                except Exception:
+                    pass
+
+            # Tier 3: crt.sh SSL Certificate earliest issuance date (100% free, works on .ai, .io, .dev, .so, .app!)
+            if label == "Unknown":
+                try:
+                    crt = client.get(f"https://crt.sh/?q={lookup_domain}&output=json", timeout=6.0)
+                    if crt.status_code == 200:
+                        certs = crt.json()
+                        if isinstance(certs, list) and certs:
+                            dates = [
+                                str(c.get("not_before") or "")[:10]
+                                for c in certs
+                                if c.get("not_before")
+                            ]
+                            valid_dates = sorted(d for d in dates if len(d) == 10 and d[4] == "-")
+                            if valid_dates:
+                                reg_dt = datetime.strptime(valid_dates[0], "%Y-%m-%d").replace(
                                     tzinfo=timezone.utc
                                 )
                                 years = (datetime.now(timezone.utc) - reg_dt).days / 365.25
@@ -299,6 +338,134 @@ def _detect_frameworks_from_pages(text: str, urls: list[str], extra_links: str =
         if any(n in blob for n in needles):
             detected.append(name)
     return detected
+
+
+_TECH_CACHE: dict[str, list[str]] = {}
+_TECH_INFLIGHT: set[str] = set()
+_TECH_LOCK = threading.Lock()
+
+
+def _load_tech_cache() -> None:
+    if not TECH_CACHE_FILE.exists():
+        return
+    try:
+        data = json.loads(TECH_CACHE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if isinstance(v, list):
+                    _TECH_CACHE[str(k)] = [str(x) for x in v if str(x).strip()]
+    except Exception:
+        pass
+
+
+def _save_tech_cache() -> None:
+    try:
+        with _TECH_LOCK:
+            TECH_CACHE_FILE.write_text(json.dumps(_TECH_CACHE, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+_load_tech_cache()
+
+
+def _fetch_tech_background(domain: str) -> None:
+    """Lightweight homepage HTML (first 40KB) + HTTP Header tech sniffer."""
+    detected: list[str] = []
+    try:
+        with httpx.Client(
+            timeout=5.0,
+            follow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; GetIdeaBot/1.0)"},
+        ) as client:
+            resp = client.get(f"https://{domain}")
+            hdr_blob = " ".join(f"{k}:{v}" for k, v in resp.headers.items()).lower()
+            html_blob = (resp.text or "")[:40000].lower()
+            blob = f"{hdr_blob} {html_blob}"
+
+            header_and_html_sigs = [
+                ("Next.js", ("_next/static", "__next_data__", "x-powered-by:next.js", "next-head-count")),
+                ("React", ("data-reactroot", "react-dom", "react.production")),
+                ("Vue.js", ("__vue__", "vue.runtime", "data-v-")),
+                ("Nuxt", ("__nuxt", "_nuxt/", "x-powered-by:nuxt")),
+                ("Astro", ("astro-island", "_astro/", "content=\"astro")),
+                ("Svelte", ("svelte-", "__sveltekit")),
+                ("Angular", ("ng-version", "ng-app")),
+                ("Vite", ("/@vite/", "vite/preload")),
+                ("Tailwind CSS", ("tailwind", "tw-bg-", "tw-flex")),
+                ("Bootstrap", ("bootstrap.min.css", "bootstrap.bundle")),
+                ("WordPress", ("wp-content/", "wp-includes/", "content=\"wordpress")),
+                ("Webflow", ("webflow.com", "website-files.com", "data-wf-site")),
+                ("Framer", ("framerusercontent.com", "content=\"framer", "data-framer-")),
+                ("Shopify", ("cdn.shopify.com", "x-shopify-", "myshopify.com")),
+                ("Ghost", ("content=\"ghost", "ghost-sdk")),
+                ("Wix", ("wixstatic.com", "x-wix-")),
+                ("Squarespace", ("squarespace.com", "static1.squarespace")),
+                ("Docusaurus", ("content=\"docusaurus", "docusaurus")),
+                ("Mintlify", ("mintlify", "mintcdn.com")),
+                ("GitBook", ("gitbook.io", "gitbook-")),
+                ("Vercel", ("x-vercel-id", "server:vercel", "vercel-insights")),
+                ("Netlify", ("x-nf-request-id", "server:netlify")),
+                ("Cloudflare", ("cf-ray:", "server:cloudflare", "cloudflareinsights")),
+                ("AWS CloudFront", ("x-amz-cf-id", "cloudfront")),
+                ("Nginx", ("server:nginx",)),
+                ("Stripe", ("js.stripe.com", "stripe.com")),
+                ("Paddle", ("cdn.paddle.com", "paddle.js")),
+                ("Supabase", ("supabase.co", "supabase.com")),
+                ("Firebase", ("firebaseapp.com", "gstatic.com/firebasejs")),
+                ("Clerk", ("clerk.com", "clerk.accounts.dev")),
+                ("PostHog", ("posthog.com", "us.i.posthog.com")),
+                ("Plausible", ("plausible.io/js",)),
+                ("Google Analytics", ("googletagmanager.com", "gtag(", "google-analytics.com")),
+                ("Intercom", ("widget.intercom.io", "intercomcdn.com")),
+                ("HubSpot", ("js.hs-scripts.com", "hubspot.com")),
+            ]
+            for name, needles in header_and_html_sigs:
+                if any(n in blob for n in needles):
+                    detected.append(name)
+    except Exception:
+        pass
+    finally:
+        with _TECH_LOCK:
+            _TECH_CACHE[domain] = detected
+            _TECH_INFLIGHT.discard(domain)
+        _save_tech_cache()
+
+
+def _lookup_tech_stack(domain: str) -> list[str]:
+    """Non-blocking cached homepage HTML + HTTP Header tech sniffer."""
+    if domain in _TECH_CACHE:
+        return _TECH_CACHE[domain]
+    if domain not in _TECH_INFLIGHT:
+        _TECH_INFLIGHT.add(domain)
+        _ENRICHMENT_POOL.submit(_fetch_tech_background, domain)
+    return []
+
+
+def _compute_growth_velocity(domain_age: str, search_rank: str) -> str:
+    """Compare Domain Age vs Tranco Traffic Rank to spot fast-growing breakout sites."""
+    rank_m = re.search(r"#([\d,]+)", search_rank or "")
+    rank_val = int(rank_m.group(1).replace(",", "")) if rank_m else None
+
+    age_years: float | None = None
+    if domain_age.startswith("<1 yr"):
+        age_years = 0.5
+    else:
+        age_m = re.search(r"([\d.]+)\s*yrs", domain_age or "")
+        if age_m:
+            age_years = float(age_m.group(1))
+
+    if rank_val is not None:
+        if age_years is not None and age_years <= 2.0 and rank_val <= 500000:
+            return "Breakout Growth (<2 yrs + High Traffic)"
+        if age_years is not None and age_years <= 3.0:
+            return "Fast Traction (Young + Ranked)"
+        if rank_val <= 100000:
+            return "Established Leader (Top 100K)"
+        return "Steady Ranked Site"
+    if age_years is not None and age_years <= 2.0:
+        return "New / Early Stage (<2 yrs, Low Competition)"
+    return "Niche / Low Competition"
 
 
 _TRANCO_CACHE: dict[str, tuple[int | None, str]] = {}
@@ -924,7 +1091,7 @@ class AutoDiscoveryEngine:
                     )
                 )
 
-                # Read real technologies & features from DB tables, with expanded page & external-link fallback
+                # Read real technologies & features from DB tables + page text + cached HTML/header sniffer
                 db_techs = get_website_technologies(db, w.id)
                 frameworks: list[str] = [t["name"] for t in db_techs if t.get("name")]
                 if not frameworks and crawled_pages:
@@ -934,6 +1101,11 @@ class AutoDiscoveryEngine:
                     frameworks = _detect_frameworks_from_pages(
                         page_text_sample, page_urls, ext_links_blob
                     )
+                sniffed_tech = _lookup_tech_stack(w.domain)
+                if sniffed_tech:
+                    for t_name in sniffed_tech:
+                        if t_name not in frameworks:
+                            frameworks.append(t_name)
                 db_features = get_website_features(db, w.id)
                 feature_count = len(db_features)
 
@@ -949,11 +1121,12 @@ class AutoDiscoveryEngine:
 
                 is_analyzed = latest_analysis is not None or len(crawled_pages) > 0
                 category = _classify_category(w.domain, page_text_sample)
-                domain_age = _lookup_domain_age(w.domain) if is_analyzed else "Pending"
+                domain_age = _lookup_domain_age(w.domain)
                 if is_analyzed:
                     monetization, _evidence = _detect_real_monetization(page_urls, page_text_sample)
                     est_da, search_rank = _lookup_tranco_rank(w.domain)
                     est_traffic = _estimate_traffic_from_tranco(search_rank)
+                    growth_velocity = _compute_growth_velocity(domain_age, search_rank)
                     mon_counter[monetization] += 1
                     seo_gap = max(0, 95 - int(seo_score or 70))
                     opp_score = min(98, max(20, int(seo_gap * 0.9 + (20 if monetization != "Content / Free Tool" else 5))))
@@ -962,6 +1135,7 @@ class AutoDiscoveryEngine:
                     est_da = None
                     search_rank = "Pending analysis"
                     est_traffic = "Pending"
+                    growth_velocity = "Pending"
                     opp_score = None
 
                 cat_counter[category] += 1
@@ -993,6 +1167,7 @@ class AutoDiscoveryEngine:
                         "est_da": est_da,
                         "search_rank": search_rank,
                         "est_traffic": est_traffic,
+                        "growth_velocity": growth_velocity,
                         "opportunity_score": opp_score,
                         "recent_pages": page_urls[:6],
                         "live_snippets": live_snippets[:8],
@@ -1042,12 +1217,48 @@ class AutoDiscoveryEngine:
         finally:
             db.close()
 
+    def _sweep_enrichment_batch(self, user_id: int, batch_size: int = 8) -> None:
+        """Gently backfill Domain Age, Tech Stack, and Tranco Rank for all DB sites in the background."""
+        db = SessionLocal()
+        try:
+            domains = db.scalars(
+                select(Website.domain)
+                .where(Website.owner_user_id == user_id)
+                .order_by(desc(Website.created_at))
+            ).all()
+            queued = 0
+            for dom in domains:
+                needs_any = (
+                    dom not in _DOMAIN_AGE_CACHE
+                    or dom not in _TECH_CACHE
+                    or dom not in _TRANCO_CACHE
+                )
+                if not needs_any:
+                    continue
+                if dom not in _DOMAIN_AGE_CACHE:
+                    _lookup_domain_age(dom)
+                if dom not in _TECH_CACHE:
+                    _lookup_tech_stack(dom)
+                if dom not in _TRANCO_CACHE:
+                    _lookup_tranco_rank(dom)
+                queued += 1
+                if queued >= batch_size:
+                    break
+        except Exception:
+            pass
+        finally:
+            db.close()
+
     def _loop(self) -> None:
-        """Non-stop back-to-back loop: as soon as one site finishes, immediately start the next."""
+        """Non-stop back-to-back loop + gentle background enrichment sweeper for all 900+ DB sites."""
+        tick = 0
         while not self._stop_event.wait(timeout=5.0):
+            tick += 1
             with self._lock:
                 enabled = self.enabled
                 uid = self.owner_user_id
+            if uid is not None and tick % 3 == 0:
+                self._sweep_enrichment_batch(uid, batch_size=8)
             if not enabled or uid is None:
                 continue
             if not self._has_active_job(uid):
