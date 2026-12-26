@@ -27,6 +27,7 @@ from app.services.website_service import normalize_website_url
 logger = logging.getLogger(__name__)
 
 STATE_FILE = Path(__file__).resolve().parents[2] / "auto_discovery_state.json"
+DOMAIN_AGE_CACHE_FILE = Path(__file__).resolve().parents[2] / "domain_age_cache.json"
 
 EXCLUDED_AGGREGATORS = frozenset(
     {
@@ -167,29 +168,82 @@ def _detect_real_monetization(urls: list[str], combined_text: str) -> tuple[str,
 
 _DOMAIN_AGE_CACHE: dict[str, str] = {}
 _DOMAIN_AGE_INFLIGHT: set[str] = set()
+_DOMAIN_AGE_LOCK = threading.Lock()
+
+
+def _load_domain_age_cache() -> None:
+    if not DOMAIN_AGE_CACHE_FILE.exists():
+        return
+    try:
+        data = json.loads(DOMAIN_AGE_CACHE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            _DOMAIN_AGE_CACHE.update({str(k): str(v) for k, v in data.items()})
+    except Exception:
+        pass
+
+
+def _save_domain_age_cache() -> None:
+    try:
+        with _DOMAIN_AGE_LOCK:
+            DOMAIN_AGE_CACHE_FILE.write_text(
+                json.dumps(_DOMAIN_AGE_CACHE, indent=2), encoding="utf-8"
+            )
+    except Exception:
+        pass
+
+
+_load_domain_age_cache()
 
 
 def _fetch_rdap_background(domain: str) -> None:
+    label = "Unknown"
     try:
-        with httpx.Client(timeout=3.0, follow_redirects=True) as client:
-            resp = client.get(f"https://rdap.org/domain/{domain}")
-            if resp.status_code == 200:
-                events = resp.json().get("events", [])
-                for ev in events:
-                    if ev.get("eventAction") == "registration" and ev.get("eventDate"):
-                        raw = str(ev["eventDate"]).replace("Z", "+00:00")
-                        reg_dt = datetime.fromisoformat(raw)
-                        years = (datetime.now(timezone.utc) - reg_dt).days / 365.25
-                        _DOMAIN_AGE_CACHE[domain] = (
-                            f"{years:.1f} yrs ({reg_dt.year})"
-                            if years >= 1
-                            else f"<1 yr ({reg_dt.year})"
-                        )
-                        return
-    except Exception:
-        pass
-    _DOMAIN_AGE_CACHE[domain] = "Unknown"
-    _DOMAIN_AGE_INFLIGHT.discard(domain)
+        with httpx.Client(timeout=4.0, follow_redirects=True) as client:
+            try:
+                resp = client.get(f"https://rdap.org/domain/{domain}")
+                if resp.status_code == 200:
+                    events = resp.json().get("events", [])
+                    for ev in events:
+                        if ev.get("eventAction") == "registration" and ev.get("eventDate"):
+                            raw = str(ev["eventDate"]).replace("Z", "+00:00")
+                            reg_dt = datetime.fromisoformat(raw)
+                            years = (datetime.now(timezone.utc) - reg_dt).days / 365.25
+                            label = (
+                                f"{years:.1f} yrs ({reg_dt.year})"
+                                if years >= 1
+                                else f"<1 yr ({reg_dt.year})"
+                            )
+                            break
+            except Exception:
+                pass
+
+            if label == "Unknown":
+                try:
+                    wb = client.get(
+                        f"https://web.archive.org/cdx/search/cdx?url={domain}&output=json&limit=1&fl=timestamp"
+                    )
+                    if wb.status_code == 200:
+                        rows = wb.json()
+                        if isinstance(rows, list) and len(rows) >= 2 and rows[1]:
+                            ts = str(rows[1][0])
+                            if len(ts) >= 8 and ts[:8].isdigit():
+                                reg_dt = datetime.strptime(ts[:8], "%Y%m%d").replace(
+                                    tzinfo=timezone.utc
+                                )
+                                years = (datetime.now(timezone.utc) - reg_dt).days / 365.25
+                                label = (
+                                    f"{years:.1f} yrs ({reg_dt.year})"
+                                    if years >= 1
+                                    else f"<1 yr ({reg_dt.year})"
+                                )
+                except Exception:
+                    pass
+    finally:
+        with _DOMAIN_AGE_LOCK:
+            _DOMAIN_AGE_CACHE[domain] = label
+            _DOMAIN_AGE_INFLIGHT.discard(domain)
+        if label != "Unknown":
+            _save_domain_age_cache()
 
 
 def _lookup_domain_age(domain: str) -> str:
@@ -204,20 +258,34 @@ def _lookup_domain_age(domain: str) -> str:
     return "Checking…"
 
 
-def _detect_frameworks_from_pages(text: str, urls: list[str]) -> list[str]:
-    blob = f"{text} {' '.join(urls)}".lower()
+def _detect_frameworks_from_pages(text: str, urls: list[str], extra_links: str = "") -> list[str]:
+    blob = f"{text} {' '.join(urls)} {extra_links}".lower()
     detected: list[str] = []
     signatures = [
         ("Next.js", ("_next/", "nextjs", "next.js")),
         ("React", ("react", "reactjs")),
         ("Vue.js", ("vuejs", "nuxt", "__nuxt")),
+        ("Astro", ("astro.build", "_astro/")),
+        ("Svelte", ("svelte", "sveltekit")),
         ("Tailwind CSS", ("tailwind",)),
         ("WordPress", ("wp-content", "wp-includes", "wordpress")),
-        ("Webflow", ("webflow",)),
+        ("Webflow", ("webflow", "website-files.com")),
+        ("Framer", ("framer.com", "framerusercontent")),
         ("Shopify", ("shopify", "myshopify")),
+        ("Vercel", ("vercel.app", "vercel.com", "vercel-insights")),
+        ("Netlify", ("netlify.app", "netlify.com")),
+        ("Cloudflare", ("cloudflare", "pages.dev")),
         ("Stripe", ("stripe.com", "js.stripe")),
-        ("Cloudflare", ("cloudflare",)),
+        ("Paddle", ("paddle.com", "paddle.js")),
+        ("Supabase", ("supabase.co", "supabase.com")),
+        ("Firebase", ("firebaseapp.com", "firebaseio.com")),
+        ("Clerk", ("clerk.com", "clerk.dev")),
+        ("PostHog", ("posthog.com", "posthog")),
+        ("Plausible", ("plausible.io",)),
+        ("Intercom", ("intercom.io", "intercomcdn")),
+        ("HubSpot", ("hubspot.com", "hs-scripts")),
         ("Google Analytics", ("googletagmanager", "gtag", "google-analytics")),
+        ("Google Fonts", ("fonts.googleapis.com", "fonts.gstatic.com")),
     ]
     for name, needles in signatures:
         if any(n in blob for n in needles):
@@ -287,19 +355,24 @@ def _lookup_tranco_rank(domain: str) -> tuple[int | None, str]:
 
 
 def _compute_seo_score_from_pages(pages: list[Page]) -> int | None:
-    ok_pages = [p for p in pages if (p.title or "").strip() or (p.content or "").strip()]
-    if not ok_pages:
+    if not pages:
         return None
-    total = len(ok_pages)
-    with_title = sum(1 for p in ok_pages if (p.title or "").strip())
-    with_desc = sum(1 for p in ok_pages if (p.meta_description or "").strip())
-    with_content = sum(1 for p in ok_pages if len((p.content or "").strip()) >= 120)
+    total = len(pages)
+    with_title = sum(1 for p in pages if (p.title or "").strip())
+    with_desc = sum(1 for p in pages if (p.meta_description or "").strip())
+    with_h1 = sum(1 for p in pages if (p.h1_count or 0) > 0)
+    with_canonical = sum(1 for p in pages if (p.canonical_url or "").strip())
+    with_og = sum(1 for p in pages if (p.og_title or "").strip())
+    with_content = sum(1 for p in pages if len((p.content or "").strip()) >= 80)
     score = int(
-        (with_title / total) * 35
-        + (with_desc / total) * 35
-        + (with_content / total) * 30
+        (with_title / total) * 25
+        + (with_desc / total) * 25
+        + (with_h1 / total) * 15
+        + (with_canonical / total) * 10
+        + (with_og / total) * 10
+        + (with_content / total) * 15
     )
-    return max(30, min(98, score))
+    return max(20, min(98, score))
 
 
 def _estimate_da_and_rank(seo_score: float | None, tech_count: int, feature_count: int) -> tuple[int, str]:
@@ -745,11 +818,16 @@ class AutoDiscoveryEngine:
                     )
                 )
 
-                # Read real technologies & features from DB tables, with page-content fallback
+                # Read real technologies & features from DB tables, with expanded page & external-link fallback
                 db_techs = get_website_technologies(db, w.id)
                 frameworks: list[str] = [t["name"] for t in db_techs if t.get("name")]
                 if not frameworks and crawled_pages:
-                    frameworks = _detect_frameworks_from_pages(page_text_sample, page_urls)
+                    ext_links_blob = " ".join(
+                        json.dumps(p.external_links or []) for p in crawled_pages[:10]
+                    )
+                    frameworks = _detect_frameworks_from_pages(
+                        page_text_sample, page_urls, ext_links_blob
+                    )
                 db_features = get_website_features(db, w.id)
                 feature_count = len(db_features)
 
