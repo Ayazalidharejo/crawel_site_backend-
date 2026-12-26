@@ -396,7 +396,7 @@ def _fetch_live_internet_candidates(limit: int = 35) -> list[dict[str, str]]:
     """Infinite paginated multi-source discovery across GitHub, Hacker News (Show/Top/New), and Product Hunt."""
     global _DISCOVERY_PAGE
     page_num = _DISCOVERY_PAGE
-    _DISCOVERY_PAGE = (_DISCOVERY_PAGE % 15) + 1
+    _DISCOVERY_PAGE = (_DISCOVERY_PAGE % 100) + 1
 
     discovered: list[dict[str, str]] = []
     seen_hosts: set[str] = set()
@@ -419,56 +419,48 @@ def _fetch_live_internet_candidates(limit: int = 35) -> list[dict[str, str]]:
 
     gh_headers = {"Accept": "application/vnd.github+json", "User-Agent": "GetIdea-2027-Bot"}
 
-    with httpx.Client(timeout=8.0, follow_redirects=True) as client:
-        # Source 1: Balanced Global Discovery — Big Giants + Medium SaaS + Small Indie Micro-Tools (pages 1..15)
+    with httpx.Client(timeout=6.0, follow_redirects=True) as client:
+        # Source 1 (ULTRA-FAST): HN Algolia Bulk API — 50 fresh Show HN launches in ONE single 200ms request!
+        try:
+            alg = client.get(
+                f"https://hn.algolia.com/api/v1/search_by_date?tags=show_hn&hitsPerPage=50&page={page_num - 1}"
+            )
+            if alg.status_code == 200:
+                for hit in alg.json().get("hits", []):
+                    raw_url = hit.get("url")
+                    title = str(hit.get("title") or "").replace("Show HN:", "").strip()
+                    if isinstance(raw_url, str) and "github.io" not in raw_url.lower():
+                        add_candidate(raw_url, title, f"Show HN launch: {title}")
+        except Exception as exc:
+            logger.warning("HN Algolia discovery skipped: %s", exc)
+
+        # Source 2: GitHub Paginated Discovery (1 single request per cycle to stay under rate limit!)
         gh_queries = [
             "created:>2024-01-01+stars:>500",
             "created:>2025-06-01+stars:50..500",
             "created:>2026-01-01+stars:10..50",
         ]
-        for q in gh_queries:
-            try:
-                gh = client.get(
-                    f"https://api.github.com/search/repositories?q={q}&sort=stars&per_page=15&page={page_num}",
-                    headers=gh_headers,
-                )
-                if gh.status_code == 200:
-                    for repo in gh.json().get("items", []):
-                        homepage = repo.get("homepage")
-                        if (
-                            isinstance(homepage, str)
-                            and homepage.startswith("http")
-                            and "github.io" not in homepage.lower()
-                        ):
-                            add_candidate(
-                                homepage,
-                                str(repo.get("name") or ""),
-                                f"GitHub product ({repo.get('stargazers_count', 0)}★): {repo.get('description') or ''}",
-                            )
-            except Exception as exc:
-                logger.warning("GitHub paginated discovery skipped (%s): %s", q, exc)
-
-        # Source 2: Hacker News Top + Show HN (paginated offset)
+        q = gh_queries[(page_num - 1) % len(gh_queries)]
         try:
-            feed = "showstories.json" if page_num % 2 == 1 else "topstories.json"
-            resp = client.get(f"https://hacker-news.firebaseio.com/v0/{feed}")
-            if resp.status_code == 200:
-                offset = ((page_num - 1) * 20) % 200
-                for sid in resp.json()[offset : offset + 30]:
-                    item_resp = client.get(f"https://hacker-news.firebaseio.com/v0/item/{sid}.json")
-                    if item_resp.status_code != 200:
-                        continue
-                    item = item_resp.json() or {}
-                    if int(item.get("score") or 0) < 10:
-                        continue
-                    raw_url = item.get("url")
-                    title = str(item.get("title") or "").replace("Show HN:", "").strip()
-                    if isinstance(raw_url, str) and "github.io" not in raw_url.lower():
-                        add_candidate(raw_url, title, f"Trending HN ({item.get('score')} pts): {title}")
-                    if len(discovered) >= 35:
-                        break
+            gh = client.get(
+                f"https://api.github.com/search/repositories?q={q}&sort=stars&per_page=30&page={page_num}",
+                headers=gh_headers,
+            )
+            if gh.status_code == 200:
+                for repo in gh.json().get("items", []):
+                    homepage = repo.get("homepage")
+                    if (
+                        isinstance(homepage, str)
+                        and homepage.startswith("http")
+                        and "github.io" not in homepage.lower()
+                    ):
+                        add_candidate(
+                            homepage,
+                            str(repo.get("name") or ""),
+                            f"GitHub product ({repo.get('stargazers_count', 0)}★): {repo.get('description') or ''}",
+                        )
         except Exception as exc:
-            logger.warning("Hacker News discovery skipped: %s", exc)
+            logger.warning("GitHub paginated discovery skipped (%s): %s", q, exc)
 
         # Source 3: Product Hunt Live RSS (today's new launches)
         try:
@@ -479,6 +471,54 @@ def _fetch_live_internet_candidates(limit: int = 35) -> list[dict[str, str]]:
                     add_candidate(link, "", "New Product Hunt launch")
         except Exception as exc:
             logger.warning("Product Hunt discovery skipped: %s", exc)
+
+    return discovered
+
+
+def _harvest_db_external_link_candidates(
+    db: Session,
+    user_id: int,
+    existing_domains: set[str],
+    limit: int = 60,
+) -> list[dict[str, str]]:
+    """Link-to-link web graph discovery: harvest fresh external domains from already-crawled pages' external_links."""
+    discovered: list[dict[str, str]] = []
+    seen_hosts: set[str] = set(existing_domains)
+
+    # Pull recent crawled pages that have external_links
+    rows = db.execute(
+        select(Page.external_links, Website.domain)
+        .join(Website, Website.id == Page.website_id)
+        .where(
+            Website.owner_user_id == user_id,
+            Page.external_links.isnot(None),
+        )
+        .order_by(Page.id.desc())
+        .limit(400)
+    ).all()
+
+    for ext_links, source_domain in rows:
+        if not isinstance(ext_links, list):
+            continue
+        for raw_url in ext_links:
+            if not isinstance(raw_url, str) or not raw_url.startswith("http"):
+                continue
+            valid = _is_valid_candidate_host(raw_url)
+            if not valid:
+                continue
+            root_url, host = valid
+            if host in seen_hosts:
+                continue
+            seen_hosts.add(host)
+            discovered.append(
+                {
+                    "url": root_url,
+                    "name": host,
+                    "description": f"Discovered via external link from {source_domain}",
+                }
+            )
+            if len(discovered) >= limit:
+                return discovered
 
     return discovered
 
@@ -501,6 +541,7 @@ class AutoDiscoveryEngine:
         self.next_run_at: datetime | None = None
         self.total_discovered: int = 0
         self.recent_log: list[dict[str, Any]] = []
+        self._candidate_queue: list[dict[str, str]] = []
 
         self._load_state()
 
@@ -685,7 +726,9 @@ class AutoDiscoveryEngine:
                     "message": f"Started full crawl + analysis for {pending_site.domain}.",
                 }
 
-            candidates = self._candidate_pool()
+            if not self._candidate_queue:
+                self._candidate_queue = self._candidate_pool()
+            candidates = self._candidate_queue
             if not candidates:
                 with self._lock:
                     self._append_log("warning", "No candidate websites found in this cycle.")
@@ -702,7 +745,8 @@ class AutoDiscoveryEngine:
             normalized_url = ""
             domain = ""
 
-            for item in candidates:
+            while self._candidate_queue:
+                item = self._candidate_queue.pop(0)
                 try:
                     norm, dom = normalize_website_url(item["url"])
                 except ValueError:
@@ -712,6 +756,25 @@ class AutoDiscoveryEngine:
                     normalized_url = norm
                     domain = dom
                     break
+
+            # Fallback / Infinite Web-Graph Spidering: harvest external links from already-crawled DB pages!
+            if chosen is None:
+                graph_candidates = _harvest_db_external_link_candidates(
+                    db, target_user_id, existing_domains, limit=60
+                )
+                if graph_candidates:
+                    self._candidate_queue.extend(graph_candidates)
+                    while self._candidate_queue:
+                        item = self._candidate_queue.pop(0)
+                        try:
+                            norm, dom = normalize_website_url(item["url"])
+                        except ValueError:
+                            continue
+                        if dom not in existing_domains:
+                            chosen = item
+                            normalized_url = norm
+                            domain = dom
+                            break
 
             if chosen is None:
                 with self._lock:
