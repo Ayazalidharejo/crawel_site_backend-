@@ -50,9 +50,47 @@ def run_auto_discovery_now(
 
 @router.get("/insights")
 def get_auto_discovery_insights(
+    page: int = 1,
+    limit: int = 20,
+    search: str = "",
+    category: str = "ALL",
+    monetization: str = "ALL",
     current_user: User = Depends(get_current_user),
 ):
-    return auto_discovery_engine.get_market_insights(user_id=current_user.id)
+    safe_page = max(1, page)
+    safe_limit = max(1, min(100, limit))
+    full = auto_discovery_engine.get_market_insights(user_id=current_user.id)
+    all_sites = full.get("sites", [])
+
+    q = search.strip().lower()
+    filtered = []
+    for s in all_sites:
+        if category and category != "ALL" and s.get("category") != category:
+            continue
+        if monetization and monetization != "ALL" and s.get("monetization") != monetization:
+            continue
+        if q:
+            haystack = f"{s.get('domain', '')} {s.get('name', '')} {' '.join(s.get('frameworks', []))}".lower()
+            if q not in haystack:
+                continue
+        filtered.append(s)
+
+    total_filtered = len(filtered)
+    total_pages = max(1, (total_filtered + safe_limit - 1) // safe_limit)
+    clamped_page = min(safe_page, total_pages)
+    start = (clamped_page - 1) * safe_limit
+    end = start + safe_limit
+
+    return {
+        **full,
+        "sites": filtered[start:end],
+        "pagination": {
+            "page": clamped_page,
+            "limit": safe_limit,
+            "total": total_filtered,
+            "total_pages": total_pages,
+        },
+    }
 
 
 @router.post("/ai-breakdown/{website_id}", dependencies=[Depends(require_csrf)])
