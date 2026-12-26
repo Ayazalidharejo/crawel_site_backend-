@@ -31,10 +31,10 @@ from app.models.page_link import PageLink
 REQUEST_TIMEOUT = 20.0
 MAX_RESPONSE_SIZE = 2 * 1024 * 1024  # Maximum HTML response: 2 MB
 ROBOTS_MAX_RESPONSE_SIZE = 512 * 1024
-MAX_PAGES_PER_CRAWL = 100  # Maximum pages processed per crawl
+MAX_PAGES_PER_CRAWL = 30  # High-value pages per site (fast crawl + controlled DB size)
 MAX_DEPTH = 4  # Maximum depth for newly discovered pages
 
-REQUEST_DELAY = 1.0  # Delay between page requests
+REQUEST_DELAY = 0.6  # Delay between page requests
 MAX_REDIRECTS = 5  # Maximum allowed redirects
 MAX_SITEMAP_FILES = 5
 MAX_SITEMAP_URLS = 2000

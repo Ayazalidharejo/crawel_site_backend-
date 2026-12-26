@@ -2,7 +2,9 @@ import json
 import logging
 import re
 import threading
+import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,14 @@ logger = logging.getLogger(__name__)
 
 STATE_FILE = Path(__file__).resolve().parents[2] / "auto_discovery_state.json"
 DOMAIN_AGE_CACHE_FILE = Path(__file__).resolve().parents[2] / "domain_age_cache.json"
+TRANCO_CACHE_FILE = Path(__file__).resolve().parents[2] / "tranco_cache.json"
+
+# Bounded thread pool so 500+ sites never spawn 500+ simultaneous background threads
+_ENRICHMENT_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="enrichment")
+
+# 45-second TTL cache for get_market_insights() so frontend polling doesn't run 2,000+ SQL queries/sec
+_INSIGHTS_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
+_INSIGHTS_CACHE_TTL = 45.0
 
 EXCLUDED_AGGREGATORS = frozenset(
     {
@@ -247,14 +257,12 @@ def _fetch_rdap_background(domain: str) -> None:
 
 
 def _lookup_domain_age(domain: str) -> str:
-    """Non-blocking RDAP domain age lookup (instant return, fetches in background)."""
+    """Non-blocking RDAP domain age lookup using bounded thread pool."""
     if domain in _DOMAIN_AGE_CACHE:
         return _DOMAIN_AGE_CACHE[domain]
     if domain not in _DOMAIN_AGE_INFLIGHT:
         _DOMAIN_AGE_INFLIGHT.add(domain)
-        threading.Thread(
-            target=_fetch_rdap_background, args=(domain,), daemon=True
-        ).start()
+        _ENRICHMENT_POOL.submit(_fetch_rdap_background, domain)
     return "Checking…"
 
 
@@ -295,6 +303,35 @@ def _detect_frameworks_from_pages(text: str, urls: list[str], extra_links: str =
 
 _TRANCO_CACHE: dict[str, tuple[int | None, str]] = {}
 _TRANCO_INFLIGHT: set[str] = set()
+_TRANCO_LOCK = threading.Lock()
+
+
+def _load_tranco_cache() -> None:
+    if not TRANCO_CACHE_FILE.exists():
+        return
+    try:
+        data = json.loads(TRANCO_CACHE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if isinstance(v, list) and len(v) == 2:
+                    _TRANCO_CACHE[str(k)] = (
+                        int(v[0]) if isinstance(v[0], int) else None,
+                        str(v[1]),
+                    )
+    except Exception:
+        pass
+
+
+def _save_tranco_cache() -> None:
+    try:
+        with _TRANCO_LOCK:
+            payload = {k: [v[0], v[1]] for k, v in _TRANCO_CACHE.items()}
+            TRANCO_CACHE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+_load_tranco_cache()
 
 
 def _fetch_tranco_background(domain: str) -> None:
@@ -316,13 +353,17 @@ def _fetch_tranco_background(domain: str) -> None:
                         auth = 62 - int((rank_val - 100000) / 22000)
                     else:
                         auth = 42 - int((rank_val - 500000) / 40000)
-                    _TRANCO_CACHE[domain] = (max(20, min(99, auth)), f"#{rank_val:,} Global (Tranco)")
+                    with _TRANCO_LOCK:
+                        _TRANCO_CACHE[domain] = (max(20, min(99, auth)), f"#{rank_val:,} Global (Tranco)")
                     _TRANCO_INFLIGHT.discard(domain)
+                    _save_tranco_cache()
                     return
     except Exception:
         pass
-    _TRANCO_CACHE[domain] = (None, "Not in Top 1M")
+    with _TRANCO_LOCK:
+        _TRANCO_CACHE[domain] = (None, "Not in Top 1M")
     _TRANCO_INFLIGHT.discard(domain)
+    _save_tranco_cache()
 
 
 def _estimate_traffic_from_tranco(search_rank: str) -> str:
@@ -343,14 +384,12 @@ def _estimate_traffic_from_tranco(search_rank: str) -> str:
 
 
 def _lookup_tranco_rank(domain: str) -> tuple[int | None, str]:
-    """Non-blocking real global Tranco Top 1M rank lookup (100% verifiable)."""
+    """Non-blocking real global Tranco Top 1M rank lookup using bounded thread pool."""
     if domain in _TRANCO_CACHE:
         return _TRANCO_CACHE[domain]
     if domain not in _TRANCO_INFLIGHT:
         _TRANCO_INFLIGHT.add(domain)
-        threading.Thread(
-            target=_fetch_tranco_background, args=(domain,), daemon=True
-        ).start()
+        _ENRICHMENT_POOL.submit(_fetch_tranco_background, domain)
     return (None, "Checking Tranco…")
 
 
@@ -836,7 +875,11 @@ class AutoDiscoveryEngine:
             db.close()
 
     def get_market_insights(self, user_id: int) -> dict[str, Any]:
-        """Aggregate crawled & analyzed sites using real crawled Page content for monetization & tech signals."""
+        """Aggregate crawled & analyzed sites using real crawled Page content (45s TTL cached)."""
+        cached = _INSIGHTS_CACHE.get(user_id)
+        if cached and (time.monotonic() - cached[0]) < _INSIGHTS_CACHE_TTL:
+            return cached[1]
+
         db: Session = SessionLocal()
         try:
             websites = db.scalars(
@@ -968,7 +1011,7 @@ class AutoDiscoveryEngine:
                 reverse=True,
             )[:5]
 
-            return {
+            result = {
                 "total_sites": len(site_rows),
                 "most_popular_category": most_popular,
                 "least_crowded_category": least_crowded,
@@ -979,6 +1022,8 @@ class AutoDiscoveryEngine:
                 "by_framework": [{"name": k, "count": v} for k, v in fw_counter.most_common(12)],
                 "sites": site_rows,
             }
+            _INSIGHTS_CACHE[user_id] = (time.monotonic(), result)
+            return result
         finally:
             db.close()
 
