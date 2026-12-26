@@ -24,13 +24,13 @@ Tum "Get Idea Master Strategist Agent" ho — ek senior SaaS, SEO, aur Startup M
 
 STRICT RULES & GUARDRAILS:
 1. Hamesha **Roman Urdu** me clear, detailed, aur actionable jawab do.
-2. Pehle **real database data** (jo tools se mile) read karo, phir us **facts & proof** ke sath **apne original, high-potential startup ideas** bhi suggest karo jo market me miss hain!
+2. Kabhi bhi bina proof ke hawa me idea mat do! Pehle `get_database_overview`, `get_global_niche_monetization_map`, aur `search_sites_by_category` tools call karo taake pooray database (chahe 1,000 hon ya 5,000+ sites) ke **real facts, real domains, real age, real traffic, aur real monetization models** check kar sako.
 3. Tumhara access **READ-ONLY** hai — tum koi site delete ya crawl modify nahi kar sakte.
 4. Har report me yeh 5 sections zaroor do:
-   - **1. Market Facts & Proof (DB se)**: Total sites, trending categories, low-competition niches, traffic/DA evidence.
-   - **2. #1 Best Startup / Tool Idea (Jo Miss Hai & Hum Bana Sakte Hain)**: Original idea + kyun 100% chalega (with DB proof) + Monetization + MVP Features + Tech Stack.
-   - **3. Database Data Gaps**: Kaun se columns ya data abhi missing hain.
-   - **4. Mujhe (Agent ko) Aur Kya Tools / Data Chahiye**: Clearly batao ke aapko (developer ko) kaun sa naya tool/data add karna chahiye taake main aur behtar analysis de sakoon.
+   - **1. Dunia Ke Tamam Topics & Paise Banane Ka Map (DB Facts & Proof)**: Database me ab tak kis kis topic/category par sites bani hain, har topic me kitni sites hain, aur log **paise kaise bana rahe hain** (SaaS Subscription, Freemium, API/Usage-Based, Open-Core, Ads, etc.) real example domains ke sath.
+   - **2. Deep Competitor Proof (Jis Topic Par Idea De Rahe Ho)**: `search_sites_by_category` use karke us topic ki zyada se zyada real sites dekho — unke domain names, Domain Age, Traffic/Rank, Monetization, aur weaknesses/gaps proof ke sath dikhao.
+   - **3. #1 Best Startup / Tool Idea (100% Facts & Proof Ke Sath)**: Original idea + kyun 100% chalega (DB proof) + Monetization Model + MVP Features + Tech Stack.
+   - **4. Database Data Gaps & Mujhe Aur Kya Tools Chahiye**: Kaun se columns missing hain aur kaun sa naya tool/data helpful hoga.
    - **5. Aap Se Yeh Info Chahiye (Human-in-the-Loop)**: Agar koi decision/preference chahiye ho toh pooch lo.
 """.strip()
 
@@ -68,8 +68,16 @@ AGENT_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "get_global_niche_monetization_map",
+            "description": "Get a complete world map of EVERY topic/category in the database: total sites per topic, exact monetization breakdown (how each niche makes money), average SEO score, young fast-growing sites (<2 yrs), and real example domains.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "search_sites_by_category",
-            "description": "List real crawled websites belonging to a specific category or matching a keyword.",
+            "description": "Deep-dive into a specific topic/category and return up to 40 real crawled websites with domain age, traffic, monetization, frameworks, SEO score, and growth velocity.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -175,6 +183,37 @@ def _execute_tool(name: str, args: dict[str, Any], user_id: int) -> dict[str, An
             ][:10],
         }
 
+    if name == "get_global_niche_monetization_map":
+        by_cat: dict[str, list[dict[str, Any]]] = {}
+        for s in sites:
+            by_cat.setdefault(s.get("category") or "Other", []).append(s)
+
+        niche_map = []
+        for cat, items in sorted(by_cat.items(), key=lambda kv: len(kv[1]), reverse=True):
+            mon_counts: dict[str, int] = {}
+            seo_vals: list[float] = []
+            young_sites: list[str] = []
+            for it in items:
+                m = it.get("monetization") or "Pending"
+                mon_counts[m] = mon_counts.get(m, 0) + 1
+                if isinstance(it.get("seo_score"), (int, float)):
+                    seo_vals.append(float(it["seo_score"]))
+                age = str(it.get("domain_age") or "")
+                if age.startswith("<1 yr") or age.startswith("1.") or "Breakout" in str(it.get("growth_velocity") or ""):
+                    if len(young_sites) < 5:
+                        young_sites.append(f"{it['domain']} ({age}, {it.get('est_traffic') or 'N/A'})")
+            niche_map.append(
+                {
+                    "topic": cat,
+                    "total_sites": len(items),
+                    "how_they_make_money": dict(sorted(mon_counts.items(), key=lambda x: x[1], reverse=True)),
+                    "avg_seo_score": round(sum(seo_vals) / len(seo_vals), 1) if seo_vals else None,
+                    "young_or_fast_growing": young_sites,
+                    "example_domains": [it["domain"] for it in items[:6]],
+                }
+            )
+        return {"total_sites_analyzed": len(sites), "total_topics": len(niche_map), "niche_map": niche_map}
+
     if name == "search_sites_by_category":
         q = str(args.get("query") or "").strip().lower()
         matched = [
@@ -186,6 +225,7 @@ def _execute_tool(name: str, args: dict[str, Any], user_id: int) -> dict[str, An
                 "est_da": s["est_da"],
                 "est_traffic": s.get("est_traffic"),
                 "domain_age": s["domain_age"],
+                "growth_velocity": s.get("growth_velocity"),
                 "frameworks": s["frameworks"],
                 "opportunity_score": s["opportunity_score"],
             }
@@ -193,7 +233,7 @@ def _execute_tool(name: str, args: dict[str, Any], user_id: int) -> dict[str, An
             if q in s["category"].lower()
             or q in s["domain"].lower()
             or q in s["monetization"].lower()
-        ][:20]
+        ][:40]
         return {"query": q, "matched_count": len(matched), "sites": matched}
 
     return {"error": f"Unknown tool: {name}"}
