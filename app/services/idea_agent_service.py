@@ -14,6 +14,7 @@ from app.models.analysis import Analysis
 from app.models.page import Page
 from app.models.website import Website
 from app.services.auto_discovery_service import auto_discovery_engine
+from app.services.trends_service import get_keyword_demand
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +83,20 @@ AGENT_TOOLS = [
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Category name or keyword (e.g. 'AI Tools', 'Fintech', 'SaaS')"}
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_keyword_search_demand",
+            "description": "Check live Google Search Demand, autocomplete queries, and Google Trends for any niche or startup idea keyword to verify real user demand before recommending an idea.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keyword or niche to verify search demand (e.g. 'ai invoice generator', 'pdf converter')"}
                 },
                 "required": ["query"],
             },
@@ -235,6 +250,10 @@ def _execute_tool(name: str, args: dict[str, Any], user_id: int) -> dict[str, An
             or q in s["monetization"].lower()
         ][:40]
         return {"query": q, "matched_count": len(matched), "sites": matched}
+
+    if name == "check_keyword_search_demand":
+        q = str(args.get("query") or "").strip()
+        return get_keyword_demand(custom_query=q)
 
     return {"error": f"Unknown tool: {name}"}
 

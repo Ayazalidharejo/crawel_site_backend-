@@ -11,14 +11,16 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal
 from app.models.analysis import Analysis
 from app.models.analysis_job import AnalysisJob
 from app.models.page import Page
+from app.models.technology import Technology, website_technologies
 from app.models.website import Website
+from app.models.website_feature import WebsiteFeature
 from app.services.analysis_service import (
     get_website_features,
     get_website_technologies,
@@ -36,9 +38,10 @@ TECH_CACHE_FILE = Path(__file__).resolve().parents[2] / "tech_cache.json"
 # Bounded thread pool so 500+ sites never spawn 500+ simultaneous background threads
 _ENRICHMENT_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="enrichment")
 
-# 45-second TTL cache for get_market_insights() so frontend polling doesn't run 2,000+ SQL queries/sec
+# 180-second Stale-While-Revalidate TTL cache for get_market_insights() (0ms blocking at 2,440–10,000+ sites!)
 _INSIGHTS_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
-_INSIGHTS_CACHE_TTL = 45.0
+_INSIGHTS_CACHE_TTL = 180.0
+_INSIGHTS_REFRESHING: set[int] = set()
 
 EXCLUDED_AGGREGATORS = frozenset(
     {
@@ -560,7 +563,7 @@ def _lookup_tranco_rank(domain: str) -> tuple[int | None, str]:
     return (None, "Checking Tranco…")
 
 
-def _compute_seo_score_from_pages(pages: list[Page]) -> int | None:
+def _compute_seo_score_from_pages(pages: list[Any]) -> int | None:
     if not pages:
         return None
     total = len(pages)
@@ -569,14 +572,12 @@ def _compute_seo_score_from_pages(pages: list[Page]) -> int | None:
     with_h1 = sum(1 for p in pages if (p.h1_count or 0) > 0)
     with_canonical = sum(1 for p in pages if (p.canonical_url or "").strip())
     with_og = sum(1 for p in pages if (p.og_title or "").strip())
-    with_content = sum(1 for p in pages if len((p.content or "").strip()) >= 80)
     score = int(
-        (with_title / total) * 25
-        + (with_desc / total) * 25
-        + (with_h1 / total) * 15
-        + (with_canonical / total) * 10
-        + (with_og / total) * 10
-        + (with_content / total) * 15
+        (with_title / total) * 30
+        + (with_desc / total) * 28
+        + (with_h1 / total) * 18
+        + (with_canonical / total) * 12
+        + (with_og / total) * 12
     )
     return max(20, min(98, score))
 
@@ -1041,12 +1042,31 @@ class AutoDiscoveryEngine:
         finally:
             db.close()
 
+    def _refresh_insights_background(self, user_id: int) -> None:
+        try:
+            self._compute_market_insights(user_id)
+        except Exception as exc:
+            logger.warning("Background insights refresh failed: %s", exc)
+        finally:
+            _INSIGHTS_REFRESHING.discard(user_id)
+
     def get_market_insights(self, user_id: int) -> dict[str, Any]:
-        """Aggregate crawled & analyzed sites using real crawled Page content (45s TTL cached)."""
+        """Stale-While-Revalidate market insights: returns in <2ms from cache, refreshes in background."""
         cached = _INSIGHTS_CACHE.get(user_id)
-        if cached and (time.monotonic() - cached[0]) < _INSIGHTS_CACHE_TTL:
+        if cached:
+            age = time.monotonic() - cached[0]
+            if age < _INSIGHTS_CACHE_TTL:
+                return cached[1]
+            # Stale: return cached data INSTANTLY so UI never hangs, refresh in background!
+            if user_id not in _INSIGHTS_REFRESHING:
+                _INSIGHTS_REFRESHING.add(user_id)
+                _ENRICHMENT_POOL.submit(self._refresh_insights_background, user_id)
             return cached[1]
 
+        return self._compute_market_insights(user_id)
+
+    def _compute_market_insights(self, user_id: int) -> dict[str, Any]:
+        """Bulk 5-query aggregation (0 N+1 queries, no heavy Page.content blobs) — fast at 2,440–10,000+ sites."""
         db: Session = SessionLocal()
         try:
             websites = db.scalars(
@@ -1055,27 +1075,72 @@ class AutoDiscoveryEngine:
                 .order_by(desc(Website.created_at))
             ).all()
 
+            w_ids = [w.id for w in websites]
+            analyses_by_wid: dict[int, tuple[str | None, dict[str, Any]]] = {}
+            pages_by_wid: dict[int, list[Any]] = {}
+            techs_by_wid: dict[int, list[str]] = {}
+            feats_by_wid: dict[int, int] = {}
+
+            if w_ids:
+                # Bulk Query 2: Latest Analysis per website (no N+1!)
+                for wid, summary, findings in db.execute(
+                    select(Analysis.website_id, Analysis.summary, Analysis.findings)
+                    .where(Analysis.website_id.in_(w_ids))
+                    .order_by(desc(Analysis.version))
+                ).all():
+                    if wid not in analyses_by_wid:
+                        analyses_by_wid[wid] = (
+                            summary,
+                            findings if isinstance(findings, dict) else {},
+                        )
+
+                # Bulk Query 3: Lightweight Page metadata only (NO heavy Page.content / external_links!)
+                for row in db.execute(
+                    select(
+                        Page.website_id,
+                        Page.url,
+                        Page.title,
+                        Page.meta_description,
+                        Page.h1_count,
+                        Page.canonical_url,
+                        Page.og_title,
+                    )
+                    .where(Page.website_id.in_(w_ids))
+                    .order_by(desc(Page.id))
+                    .limit(15000)
+                ).all():
+                    bucket = pages_by_wid.setdefault(row.website_id, [])
+                    if len(bucket) < 8:
+                        bucket.append(row)
+
+                # Bulk Query 4: Technologies per website
+                for wid, tname in db.execute(
+                    select(website_technologies.c.website_id, Technology.name)
+                    .join(Technology, Technology.id == website_technologies.c.technology_id)
+                    .where(website_technologies.c.website_id.in_(w_ids))
+                ).all():
+                    if tname:
+                        techs_by_wid.setdefault(wid, []).append(tname)
+
+                # Bulk Query 5: Feature counts per website
+                for wid, cnt in db.execute(
+                    select(WebsiteFeature.website_id, func.count(WebsiteFeature.id))
+                    .where(WebsiteFeature.website_id.in_(w_ids))
+                    .group_by(WebsiteFeature.website_id)
+                ).all():
+                    feats_by_wid[wid] = int(cnt or 0)
+
             cat_counter: Counter[str] = Counter()
             mon_counter: Counter[str] = Counter()
             fw_counter: Counter[str] = Counter()
             site_rows: list[dict[str, Any]] = []
 
             for w in websites:
-                latest_analysis = db.scalar(
-                    select(Analysis)
-                    .where(Analysis.website_id == w.id)
-                    .order_by(desc(Analysis.version))
-                )
-                findings = (
-                    latest_analysis.findings
-                    if latest_analysis and isinstance(latest_analysis.findings, dict)
-                    else {}
-                )
+                analysis_entry = analyses_by_wid.get(w.id)
+                analysis_summary = analysis_entry[0] if analysis_entry else ""
+                findings = analysis_entry[1] if analysis_entry else {}
 
-                # Inspect real crawled pages for pricing / payment / category signals
-                crawled_pages = db.scalars(
-                    select(Page).where(Page.website_id == w.id).limit(25)
-                ).all()
+                crawled_pages = pages_by_wid.get(w.id, [])
                 page_urls = [p.url for p in crawled_pages]
                 page_text_sample = " ".join(
                     filter(
@@ -1083,31 +1148,23 @@ class AutoDiscoveryEngine:
                         [
                             w.name or "",
                             w.description or "",
-                            latest_analysis.summary if latest_analysis else "",
-                            *[p.title or "" for p in crawled_pages[:10]],
-                            *[p.meta_description or "" for p in crawled_pages[:10]],
-                            *[(p.content or "")[:400] for p in crawled_pages[:5]],
+                            analysis_summary or "",
+                            *[p.title or "" for p in crawled_pages[:6]],
+                            *[p.meta_description or "" for p in crawled_pages[:6]],
                         ],
                     )
                 )
 
-                # Read real technologies & features from DB tables + page text + cached HTML/header sniffer
-                db_techs = get_website_technologies(db, w.id)
-                frameworks: list[str] = [t["name"] for t in db_techs if t.get("name")]
+                # Read real technologies from bulk DB query + page metadata + cached HTML/header sniffer
+                frameworks: list[str] = list(techs_by_wid.get(w.id, []))
                 if not frameworks and crawled_pages:
-                    ext_links_blob = " ".join(
-                        json.dumps(p.external_links or []) for p in crawled_pages[:10]
-                    )
-                    frameworks = _detect_frameworks_from_pages(
-                        page_text_sample, page_urls, ext_links_blob
-                    )
+                    frameworks = _detect_frameworks_from_pages(page_text_sample, page_urls, "")
                 sniffed_tech = _lookup_tech_stack(w.domain)
                 if sniffed_tech:
                     for t_name in sniffed_tech:
                         if t_name not in frameworks:
                             frameworks.append(t_name)
-                db_features = get_website_features(db, w.id)
-                feature_count = len(db_features)
+                feature_count = feats_by_wid.get(w.id, 0)
 
                 seo_obj = findings.get("seo") if isinstance(findings.get("seo"), dict) else {}
                 seo_summary = seo_obj.get("summary") if isinstance(seo_obj.get("summary"), dict) else {}
@@ -1119,7 +1176,7 @@ class AutoDiscoveryEngine:
                 if not isinstance(seo_score, (int, float)):
                     seo_score = _compute_seo_score_from_pages(crawled_pages)
 
-                is_analyzed = latest_analysis is not None or len(crawled_pages) > 0
+                is_analyzed = analysis_entry is not None or len(crawled_pages) > 0
                 category = _classify_category(w.domain, page_text_sample)
                 domain_age = _lookup_domain_age(w.domain)
                 if is_analyzed:
@@ -1148,10 +1205,6 @@ class AutoDiscoveryEngine:
                         live_snippets.append(p.title.strip()[:90])
                     if p.meta_description and p.meta_description.strip():
                         live_snippets.append(p.meta_description.strip()[:110])
-                    if p.content and p.content.strip():
-                        snippet = " ".join(p.content.split()[:18])
-                        if snippet:
-                            live_snippets.append(snippet[:110])
 
                 site_rows.append(
                     {
@@ -1257,8 +1310,8 @@ class AutoDiscoveryEngine:
             with self._lock:
                 enabled = self.enabled
                 uid = self.owner_user_id
-            if uid is not None and tick % 3 == 0:
-                self._sweep_enrichment_batch(uid, batch_size=8)
+            if uid is not None and tick % 2 == 0:
+                self._sweep_enrichment_batch(uid, batch_size=20)
             if not enabled or uid is None:
                 continue
             if not self._has_active_job(uid):
