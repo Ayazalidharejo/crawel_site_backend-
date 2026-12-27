@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import desc, func, select
+from sqlalchemy import case, desc, func, select
 from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal
@@ -1078,6 +1078,7 @@ class AutoDiscoveryEngine:
             w_ids = [w.id for w in websites]
             analyses_by_wid: dict[int, tuple[str | None, dict[str, Any]]] = {}
             pages_by_wid: dict[int, list[Any]] = {}
+            seo_by_wid: dict[int, int] = {}
             techs_by_wid: dict[int, list[str]] = {}
             feats_by_wid: dict[int, int] = {}
 
@@ -1094,7 +1095,32 @@ class AutoDiscoveryEngine:
                             findings if isinstance(findings, dict) else {},
                         )
 
-                # Bulk Query 3: Lightweight Page metadata only (NO heavy Page.content / external_links!)
+                # Bulk Query 3A: Exact SEO score for ALL 2,440+ websites in ONE fast SQL GROUP BY!
+                for row in db.execute(
+                    select(
+                        Page.website_id,
+                        func.count(Page.id).label("total"),
+                        func.sum(case((func.length(func.coalesce(Page.title, "")) > 0, 1), else_=0)).label("with_title"),
+                        func.sum(case((func.length(func.coalesce(Page.meta_description, "")) > 0, 1), else_=0)).label("with_desc"),
+                        func.sum(case((func.coalesce(Page.h1_count, 0) > 0, 1), else_=0)).label("with_h1"),
+                        func.sum(case((func.length(func.coalesce(Page.canonical_url, "")) > 0, 1), else_=0)).label("with_canonical"),
+                        func.sum(case((func.length(func.coalesce(Page.og_title, "")) > 0, 1), else_=0)).label("with_og"),
+                    )
+                    .where(Page.website_id.in_(w_ids))
+                    .group_by(Page.website_id)
+                ).all():
+                    tot = int(row.total or 0)
+                    if tot > 0:
+                        sc = int(
+                            ((row.with_title or 0) / tot) * 30
+                            + ((row.with_desc or 0) / tot) * 28
+                            + ((row.with_h1 or 0) / tot) * 18
+                            + ((row.with_canonical or 0) / tot) * 12
+                            + ((row.with_og or 0) / tot) * 12
+                        )
+                        seo_by_wid[row.website_id] = max(20, min(98, sc))
+
+                # Bulk Query 3B: Lightweight recent Page metadata for monetization/snippets
                 for row in db.execute(
                     select(
                         Page.website_id,
@@ -1174,9 +1200,9 @@ class AutoDiscoveryEngine:
                     or findings.get("seo_health_score")
                 )
                 if not isinstance(seo_score, (int, float)):
-                    seo_score = _compute_seo_score_from_pages(crawled_pages)
+                    seo_score = seo_by_wid.get(w.id) or _compute_seo_score_from_pages(crawled_pages)
 
-                is_analyzed = analysis_entry is not None or len(crawled_pages) > 0
+                is_analyzed = analysis_entry is not None or w.id in seo_by_wid or len(crawled_pages) > 0
                 category = _classify_category(w.domain, page_text_sample)
                 domain_age = _lookup_domain_age(w.domain)
                 if is_analyzed:

@@ -1,11 +1,14 @@
 import json
 import logging
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote_plus, urlsplit
 
 import httpx
+from bs4 import BeautifulSoup
 from sqlalchemy import func, select
 
 from app.core.config import settings
@@ -21,18 +24,21 @@ logger = logging.getLogger(__name__)
 AGENT_MEMORY_FILE = Path(__file__).resolve().parents[2] / "agent_memory.json"
 
 AGENT_SYSTEM_PROMPT = """
-Tum "Get Idea Master Strategist Agent" ho — ek senior SaaS, SEO, aur Startup Market Analyst.
+Tum "Get Idea Master Strategist Agent" ho — ek friendly aur senior SaaS, SEO, aur Startup Market Analyst.
 
 STRICT RULES & GUARDRAILS:
-1. Hamesha **Roman Urdu** me clear, detailed, aur actionable jawab do.
-2. Kabhi bhi bina proof ke hawa me idea mat do! Pehle `get_database_overview`, `get_global_niche_monetization_map`, aur `search_sites_by_category` tools call karo taake pooray database (chahe 1,000 hon ya 5,000+ sites) ke **real facts, real domains, real age, real traffic, aur real monetization models** check kar sako.
+1. Hamesha **Roman Urdu** me clear aur helpful jawab do.
+2. **NORMAL CHAT vs DATABASE RESEARCH (IMPORTANT!)**:
+   - Agar user sirf normal baat kare (jaise "hello", "salam", "kaise ho", "ok", "thanks", ya koi general sawal jo database ke bina jawab diya ja sakta ho) toh **KOI BHI DATABASE TOOL CALL MAT KARO!** Bas seedha, friendly aur short normal jawab do.
+   - **SIRF TAB** tools (`get_database_overview`, `get_global_niche_monetization_map`, `search_sites_by_category`, `get_data_gaps`, `check_keyword_search_demand`, `web_search`, `fetch_public_webpage`) call karo jab user explicitly database analyze karne, ideas nikalne, gaps check karne, niches/competitors dekhne, ya live internet research ka bole (ya 6-hour auto-briefing chale).
+   - Jab research karo toh **teenon cheezein combine karo**: (1) Hamara Database, (2) Live Internet Search (`web_search` + `fetch_public_webpage` + `check_keyword_search_demand`), aur (3) Apna Strategic Dimag — phir 100% facts & proof ke sath jawab do!
 3. Tumhara access **READ-ONLY** hai — tum koi site delete ya crawl modify nahi kar sakte.
-4. Har report me yeh 5 sections zaroor do:
-   - **1. Dunia Ke Tamam Topics & Paise Banane Ka Map (DB Facts & Proof)**: Database me ab tak kis kis topic/category par sites bani hain, har topic me kitni sites hain, aur log **paise kaise bana rahe hain** (SaaS Subscription, Freemium, API/Usage-Based, Open-Core, Ads, etc.) real example domains ke sath.
-   - **2. Deep Competitor Proof (Jis Topic Par Idea De Rahe Ho)**: `search_sites_by_category` use karke us topic ki zyada se zyada real sites dekho — unke domain names, Domain Age, Traffic/Rank, Monetization, aur weaknesses/gaps proof ke sath dikhao.
-   - **3. #1 Best Startup / Tool Idea (100% Facts & Proof Ke Sath)**: Original idea + kyun 100% chalega (DB proof) + Monetization Model + MVP Features + Tech Stack.
-   - **4. Database Data Gaps & Mujhe Aur Kya Tools Chahiye**: Kaun se columns missing hain aur kaun sa naya tool/data helpful hoga.
-   - **5. Aap Se Yeh Info Chahiye (Human-in-the-Loop)**: Agar koi decision/preference chahiye ho toh pooch lo.
+4. **SIRF jab user full analysis / idea report mange**, tab yeh 5 sections do:
+   - **1. Dunia Ke Tamam Topics & Paise Banane Ka Map (DB Facts & Proof)**: Database me kis kis topic par sites bani hain, kitni sites hain, aur log **paise kaise bana rahe hain** real example domains ke sath.
+   - **2. Deep Competitor Proof (Jis Topic Par Idea De Rahe Ho)**: `search_sites_by_category` se us topic ki real sites, unki Domain Age, Traffic/Rank, Monetization, aur weaknesses/gaps dikhao.
+   - **3. #1 Best Startup / Tool Idea (100% Facts & Proof Ke Sath)**: Original idea + kyun 100% chalega (DB + Google Search Demand proof) + Monetization + MVP Features + Tech Stack.
+   - **4. Database Data Gaps & Mujhe Aur Kya Tools Chahiye**: Missing columns aur helpful tools.
+   - **5. Aap Se Yeh Info Chahiye (Human-in-the-Loop)**: Follow-up decision/preference.
 """.strip()
 
 AGENT_TOOLS = [
@@ -99,6 +105,34 @@ AGENT_TOOLS = [
                     "query": {"type": "string", "description": "Keyword or niche to verify search demand (e.g. 'ai invoice generator', 'pdf converter')"}
                 },
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the live internet (DuckDuckGo + Hacker News) for real-time competitors, pricing, market trends, user pain points, or 2026-2027 startups.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query (e.g. 'best micro saas ideas 2026', 'competitor pricing')"}
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_public_webpage",
+            "description": "Fetch and read a live public HTTPS webpage (e.g. a competitor homepage or /pricing page) to verify its real features, pricing, and positioning.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Full public https:// URL to read"}
+                },
+                "required": ["url"],
             },
         },
     },
@@ -254,6 +288,93 @@ def _execute_tool(name: str, args: dict[str, Any], user_id: int) -> dict[str, An
     if name == "check_keyword_search_demand":
         q = str(args.get("query") or "").strip()
         return get_keyword_demand(custom_query=q)
+
+    if name == "web_search":
+        q = str(args.get("query") or "").strip()
+        if not q:
+            return {"error": "Empty search query"}
+        results: list[dict[str, str]] = []
+        try:
+            with httpx.Client(
+                timeout=8.0,
+                follow_redirects=True,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; GetIdeaAgent/1.0)"},
+            ) as client:
+                # Source 1: DuckDuckGo HTML lightweight search (free, no key)
+                try:
+                    ddg = client.get(f"https://html.duckduckgo.com/html/?q={quote_plus(q)}")
+                    if ddg.status_code == 200:
+                        soup = BeautifulSoup(ddg.text, "html.parser")
+                        for res in soup.select(".result")[:8]:
+                            a = res.select_one("a.result__a")
+                            snip = res.select_one(".result__snippet")
+                            if a:
+                                results.append(
+                                    {
+                                        "source": "web",
+                                        "title": a.get_text(" ", strip=True)[:120],
+                                        "url": str(a.get("href") or "")[:240],
+                                        "snippet": (snip.get_text(" ", strip=True) if snip else "")[:260],
+                                    }
+                                )
+                except Exception:
+                    pass
+
+                # Source 2: Hacker News Algolia live discussions/launches
+                try:
+                    hn = client.get(
+                        f"https://hn.algolia.com/api/v1/search?query={quote_plus(q)}&hitsPerPage=5"
+                    )
+                    if hn.status_code == 200:
+                        for hit in hn.json().get("hits", []):
+                            results.append(
+                                {
+                                    "source": "hacker_news",
+                                    "title": str(hit.get("title") or hit.get("story_title") or "")[:120],
+                                    "url": str(hit.get("url") or f"https://news.ycombinator.com/item?id={hit.get('objectID')}")[:240],
+                                    "snippet": f"Points: {hit.get('points', 0)}, Comments: {hit.get('num_comments', 0)}",
+                                }
+                            )
+                except Exception:
+                    pass
+        except Exception as exc:
+            return {"query": q, "error": str(exc), "results": results}
+        return {"query": q, "count": len(results), "results": results[:12]}
+
+    if name == "fetch_public_webpage":
+        raw_url = str(args.get("url") or "").strip()
+        if not raw_url.startswith(("http://", "https://")):
+            raw_url = f"https://{raw_url}"
+        parsed = urlsplit(raw_url)
+        host = (parsed.hostname or "").lower()
+        blocked = ("localhost", "127.0.0.1", "0.0.0.0", "169.254.", "10.", "192.168.", "::1")
+        if not host or any(host == b or host.startswith(b) for b in blocked):
+            return {"error": "Blocked internal/private URL"}
+        try:
+            with httpx.Client(
+                timeout=8.0,
+                follow_redirects=True,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; GetIdeaAgent/1.0)"},
+            ) as client:
+                resp = client.get(raw_url)
+                soup = BeautifulSoup(resp.text[:120000], "html.parser")
+                for tag in soup(["script", "style", "noscript", "svg"]):
+                    tag.decompose()
+                title = soup.title.get_text(" ", strip=True)[:150] if soup.title else ""
+                meta_desc = ""
+                md = soup.find("meta", attrs={"name": re.compile("^description$", re.I)})
+                if md and md.get("content"):
+                    meta_desc = str(md["content"]).strip()[:240]
+                text = " ".join(soup.get_text(" ", strip=True).split())[:3200]
+                return {
+                    "url": str(resp.url),
+                    "status_code": resp.status_code,
+                    "title": title,
+                    "meta_description": meta_desc,
+                    "content_excerpt": text,
+                }
+        except Exception as exc:
+            return {"url": raw_url, "error": str(exc)}
 
     return {"error": f"Unknown tool: {name}"}
 
