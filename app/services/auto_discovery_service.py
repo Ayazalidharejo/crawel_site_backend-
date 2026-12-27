@@ -537,20 +537,24 @@ def _fetch_tranco_background(domain: str) -> None:
 
 
 def _estimate_traffic_from_tranco(search_rank: str) -> str:
-    """Free, transparent monthly traffic tier derived from real Tranco Global Top 1M rank."""
+    """
+    Tranco Global Rank Tier (strictly rank-based; NEVER infers exact monthly traffic visits).
+    Methodology: derived solely from Tranco Top 1M global domain list.
+    Limitation: Tranco measures global domain popularity rank, not monthly visits or revenue.
+    """
     m = re.search(r"#([\d,]+)", search_rank)
     if not m:
-        return "<5K / mo (Early)"
+        return "Not in Tranco Top 1M"
     rank_val = int(m.group(1).replace(",", ""))
     if rank_val <= 1000:
-        return "10M+ / mo"
+        return "Top 1K Global Rank (Tranco)"
     if rank_val <= 10000:
-        return "1M–10M / mo"
+        return "Top 10K Global Rank (Tranco)"
     if rank_val <= 100000:
-        return "100K–1M / mo"
+        return "Top 100K Global Rank (Tranco)"
     if rank_val <= 500000:
-        return "20K–100K / mo"
-    return "5K–20K / mo"
+        return "Top 500K Global Rank (Tranco)"
+    return "Top 1M Global Rank (Tranco)"
 
 
 def _lookup_tranco_rank(domain: str) -> tuple[int | None, str]:

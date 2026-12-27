@@ -1,6 +1,7 @@
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -80,19 +81,32 @@ def fetch_google_trending_topics() -> list[str]:
 
 
 def get_keyword_demand(custom_query: str = "") -> dict[str, Any]:
-    """Return live Google Search demand for core niches + optional custom keyword + Google Trends RSS."""
+    """
+    Return live Google Search Autocomplete breadth + Google Trends RSS topics.
+    IMPORTANT: Google Suggest is an autocomplete/search-interest signal ONLY;
+    it is NOT verified monthly search volume.
+    """
+    collected_at = datetime.now(timezone.utc).isoformat()
     niche_demand: list[dict[str, Any]] = []
     for label, seed in NICHE_SEED_KEYWORDS:
         suggs = fetch_google_suggestions(seed)
-        # More long-tail autocomplete expansions = higher active Google search breadth
-        demand_score = min(98, max(35, len(suggs) * 9 + (8 if len(suggs) >= 8 else 0)))
-        trend = "Rising ↑" if demand_score >= 85 else "Strong Demand" if demand_score >= 65 else "Steady"
+        # Autocomplete breadth indicator (0-100) — NOT verified monthly search volume.
+        breadth_score = min(98, max(20, len(suggs) * 9 + (8 if len(suggs) >= 8 else 0)))
+        signal_label = (
+            "High Autocomplete Breadth"
+            if breadth_score >= 85
+            else "Moderate Autocomplete Breadth"
+            if breadth_score >= 55
+            else "Limited Autocomplete Breadth"
+        )
         niche_demand.append(
             {
                 "niche": label,
                 "seed_keyword": seed,
-                "demand_score": demand_score,
-                "trend": trend,
+                "demand_score": breadth_score,
+                "trend": signal_label,
+                "signal_type": "autocomplete_search_interest",
+                "is_verified_search_volume": False,
                 "top_queries": suggs[:5],
             }
         )
@@ -100,16 +114,31 @@ def get_keyword_demand(custom_query: str = "") -> dict[str, Any]:
     custom_result = None
     if custom_query.strip():
         custom_suggs = fetch_google_suggestions(custom_query.strip())
-        score = min(98, max(20, len(custom_suggs) * 9 + (8 if len(custom_suggs) >= 8 else 0)))
+        score = min(98, max(10, len(custom_suggs) * 9 + (8 if len(custom_suggs) >= 8 else 0)))
         custom_result = {
             "query": custom_query.strip(),
             "demand_score": score,
-            "trend": "Rising ↑" if score >= 85 else "Strong Demand" if score >= 65 else "Niche / Low",
+            "trend": (
+                "High Autocomplete Breadth"
+                if score >= 85
+                else "Moderate Autocomplete Breadth"
+                if score >= 55
+                else "Limited Autocomplete Breadth"
+            ),
+            "signal_type": "autocomplete_search_interest",
+            "is_verified_search_volume": False,
             "suggestions": custom_suggs,
         }
 
     return {
-        "source": "Google Search Suggest & Google Trends RSS (Live)",
+        "source": "Google Search Suggest (Autocomplete) & Google Trends RSS",
+        "signal_type": "autocomplete_search_interest_and_trends_rss",
+        "is_verified_search_volume": False,
+        "collected_at": collected_at,
+        "limitations": (
+            "Google Suggest reflects autocomplete query breadth only; it is NOT verified "
+            "monthly search volume, traffic, or revenue. Google Trends RSS reflects daily US trending topics."
+        ),
         "niches": niche_demand,
         "custom": custom_result,
         "trending_now": fetch_google_trending_topics(),

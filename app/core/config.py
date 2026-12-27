@@ -34,6 +34,35 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str = ""
     OPENAI_MODEL: str = "gpt-4o-mini"
 
+    # Phase 4: Configurable 100-point Opportunity Scoring Weights (total = 100)
+    OPPORTUNITY_SCORING_VERSION: str = "v1.0"
+    SCORE_WEIGHT_MARKET_DEMAND: int = 20
+    SCORE_WEIGHT_PROBLEM_SEVERITY: int = 15
+    SCORE_WEIGHT_WILLINGNESS_TO_PAY: int = 15
+    SCORE_WEIGHT_COMPETITION_GAP: int = 15
+    SCORE_WEIGHT_MARKET_ACCESSIBILITY: int = 10
+    SCORE_WEIGHT_DEVELOPMENT_FEASIBILITY: int = 10
+    SCORE_WEIGHT_MONETIZATION_POTENTIAL: int = 10
+    SCORE_WEIGHT_DIFFERENTIATION: int = 5
+
+    # Phase 6: Configurable method-aware Validation Lab evidence-quality thresholds
+    VALIDATION_MIN_INTERVIEW_PARTICIPANTS: int = 5
+    VALIDATION_MIN_LANDING_PAGE_PARTICIPANTS: int = 50
+    VALIDATION_MIN_PRICING_COMMITMENTS: int = 2
+
+    @property
+    def opportunity_scoring_weights(self) -> dict[str, int]:
+        return {
+            "market_demand": self.SCORE_WEIGHT_MARKET_DEMAND,
+            "problem_severity": self.SCORE_WEIGHT_PROBLEM_SEVERITY,
+            "willingness_to_pay": self.SCORE_WEIGHT_WILLINGNESS_TO_PAY,
+            "competition_gap": self.SCORE_WEIGHT_COMPETITION_GAP,
+            "market_accessibility": self.SCORE_WEIGHT_MARKET_ACCESSIBILITY,
+            "development_feasibility": self.SCORE_WEIGHT_DEVELOPMENT_FEASIBILITY,
+            "monetization_potential": self.SCORE_WEIGHT_MONETIZATION_POTENTIAL,
+            "differentiation": self.SCORE_WEIGHT_DIFFERENTIATION,
+        }
+
     # Settings configuration: read environment variables from .env.
     model_config = SettingsConfigDict(
         env_file=".env",

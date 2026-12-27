@@ -17,7 +17,19 @@ from app.models.analysis import Analysis
 from app.models.page import Page
 from app.models.website import Website
 from app.services.auto_discovery_service import auto_discovery_engine
+from app.services.blueprint_service import list_blueprints
+from app.services.evidence_service import list_evidence_sources, list_research_claims
+from app.services.market_research_service import (
+    list_competitor_relationships,
+    list_market_demand_signals,
+)
+from app.services.opportunity_service import (
+    compare_opportunities as compare_opps_svc,
+    list_opportunities as list_opps_svc,
+)
+from app.services.pain_point_service import list_pain_points
 from app.services.trends_service import get_keyword_demand
+from app.services.validation_lab_service import analyze_opportunity_validation
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +146,119 @@ AGENT_TOOLS = [
                 },
                 "required": ["url"],
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "discover_market_opportunities",
+            "description": "Search evidence-backed opportunities across the full size spectrum (tiny_micro, small_niche, medium, large_enterprise, ALL) and any industry or complexity.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "size": {"type": "string", "description": "ALL, tiny_micro, small_niche, medium, large_enterprise, or unknown"},
+                    "complexity": {"type": "string", "description": "ALL, low, medium, or high"},
+                    "search": {"type": "string", "description": "Optional keyword filter"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_customer_pain_points",
+            "description": "Retrieve real public customer pain points (complaints, missing features, expensive tools, manual workflows) with mention counts and severity.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "size": {"type": "string", "description": "ALL, tiny_micro, small_niche, medium, or large_enterprise"},
+                    "category": {"type": "string", "description": "ALL, expensive, missing_feature, manual_task, complaint, etc."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_competitor_gaps",
+            "description": "List evidence-backed competitor relationships (direct, indirect, substitute, open_source, manual_workflow) and documented weaknesses.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "relationship_type": {"type": "string", "description": "ALL, direct, indirect, substitute, open_source, or manual_workflow"}
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "validate_market_demand",
+            "description": "Retrieve provenance-tracked market demand signals with explicit data_nature (measured, search_interest, discussion_frequency) and limitations.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "size": {"type": "string", "description": "ALL, tiny_micro, small_niche, medium, or large_enterprise"}
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "compare_opportunities",
+            "description": "Compare multiple opportunities side-by-side across score, size, complexity, investment, confidence, and missing evidence.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "opportunity_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "List of opportunity IDs to compare",
+                    }
+                },
+                "required": ["opportunity_ids"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "retrieve_claim_evidence",
+            "description": "Retrieve verified, estimated, inferred, or contradicted research claims and their underlying sanitized evidence sources.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "classification": {"type": "string", "description": "Optional filter: VERIFIED FACT, ESTIMATED, INFERRED, UNVERIFIED, CONTRADICTED, UNKNOWN"}
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "analyze_validation_status",
+            "description": "Analyze planned vs actually completed validation experiments for an opportunity and report whether problem & willingness-to-pay were confirmed.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "opportunity_id": {"type": "integer", "description": "Opportunity ID to inspect validation results for"}
+                },
+                "required": ["opportunity_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_business_blueprints",
+            "description": "List generated evidence-backed Business Blueprints with their status, version, industry, and opportunity size.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
 ]
@@ -375,6 +500,105 @@ def _execute_tool(name: str, args: dict[str, Any], user_id: int) -> dict[str, An
                 }
         except Exception as exc:
             return {"url": raw_url, "error": str(exc)}
+
+    if name == "discover_market_opportunities":
+        db = SessionLocal()
+        try:
+            return list_opps_svc(
+                db,
+                owner_user_id=user_id,
+                page=1,
+                limit=20,
+                search=str(args.get("search") or ""),
+                size=str(args.get("size") or "ALL"),
+                complexity=str(args.get("complexity") or "ALL"),
+            )
+        finally:
+            db.close()
+
+    if name == "find_customer_pain_points":
+        db = SessionLocal()
+        try:
+            return list_pain_points(
+                db,
+                owner_user_id=user_id,
+                page=1,
+                limit=20,
+                size_filter=str(args.get("size") or "ALL"),
+                category_filter=str(args.get("category") or "ALL"),
+            )
+        finally:
+            db.close()
+
+    if name == "find_competitor_gaps":
+        db = SessionLocal()
+        try:
+            return list_competitor_relationships(
+                db,
+                owner_user_id=user_id,
+                page=1,
+                limit=20,
+                relationship_type=str(args.get("relationship_type") or "ALL"),
+            )
+        finally:
+            db.close()
+
+    if name == "validate_market_demand":
+        db = SessionLocal()
+        try:
+            return list_market_demand_signals(
+                db,
+                owner_user_id=user_id,
+                page=1,
+                limit=20,
+                size_filter=str(args.get("size") or "ALL"),
+            )
+        finally:
+            db.close()
+
+    if name == "compare_opportunities":
+        raw_ids = args.get("opportunity_ids") or []
+        ids = [int(x) for x in raw_ids if str(x).isdigit()]
+        db = SessionLocal()
+        try:
+            return compare_opps_svc(db, owner_user_id=user_id, opportunity_ids=ids)
+        finally:
+            db.close()
+
+    if name == "retrieve_claim_evidence":
+        db = SessionLocal()
+        try:
+            return {
+                "claims": list_research_claims(
+                    db,
+                    owner_user_id=user_id,
+                    page=1,
+                    limit=15,
+                    classification=args.get("classification"),
+                ),
+                "evidence_sources": list_evidence_sources(
+                    db, owner_user_id=user_id, page=1, limit=15
+                ),
+            }
+        finally:
+            db.close()
+
+    if name == "analyze_validation_status":
+        opp_id = int(args.get("opportunity_id") or 0)
+        db = SessionLocal()
+        try:
+            return analyze_opportunity_validation(
+                db, owner_user_id=user_id, opportunity_id=opp_id
+            )
+        finally:
+            db.close()
+
+    if name == "list_business_blueprints":
+        db = SessionLocal()
+        try:
+            return list_blueprints(db, owner_user_id=user_id, page=1, limit=20)
+        finally:
+            db.close()
 
     return {"error": f"Unknown tool: {name}"}
 

@@ -4,6 +4,23 @@ venv/
 
 # Environment variables and secrets
 .env
+.env.*
+!.env.example
+
+# Backups, database dumps, and runtime state/cache files
+backups/
+*.sql
+*.sql.gz
+*_cache.json
+agent_memory.json
+incident_logs.json
+auto_discovery_state.json
+
+# Private keys and credentials
+*.pem
+*.key
+*.p12
+credentials*.json
 
 # Python generated files
 __pycache__/
@@ -16,5 +33,7 @@ __pycache__/
 # IDE settings
 .vscode/
 
-# Logs
+# Logs and temp files
 *.log
+*.tmp
+*.bak
