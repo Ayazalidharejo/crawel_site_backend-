@@ -28,7 +28,7 @@ from app.models.page_link import PageLink
 # These settings control crawler performance and protect both
 # our server and the target website from excessive requests.
 
-REQUEST_TIMEOUT = 20.0
+REQUEST_TIMEOUT = 10.0
 MAX_RESPONSE_SIZE = 2 * 1024 * 1024  # Maximum HTML response: 2 MB
 ROBOTS_MAX_RESPONSE_SIZE = 512 * 1024
 MAX_PAGES_PER_CRAWL = 30  # High-value pages per site (fast crawl + controlled DB size)
@@ -36,7 +36,7 @@ MAX_DEPTH = 4  # Maximum depth for newly discovered pages
 
 REQUEST_DELAY = 0.6  # Delay between page requests
 MAX_REDIRECTS = 5  # Maximum allowed redirects
-MAX_SITEMAP_FILES = 5
+MAX_SITEMAP_FILES = 2
 MAX_SITEMAP_URLS = 2000
 MAX_SITEMAP_RESPONSE_SIZE = 2 * 1024 * 1024
 

@@ -1330,15 +1330,30 @@ class AutoDiscoveryEngine:
     def _has_active_job(self, user_id: int) -> bool:
         db = SessionLocal()
         try:
-            active = db.scalar(
-                select(AnalysisJob.id)
+            active_jobs = db.scalars(
+                select(AnalysisJob)
                 .join(Website, Website.id == AnalysisJob.website_id)
                 .where(
                     Website.owner_user_id == user_id,
                     AnalysisJob.status.in_(["queued", "running"]),
                 )
-            )
-            return active is not None
+            ).all()
+            now = datetime.now(timezone.utc)
+            still_active = False
+            for job in active_jobs:
+                ref_time = job.started_at or job.created_at
+                if ref_time is not None:
+                    if ref_time.tzinfo is None:
+                        ref_time = ref_time.replace(tzinfo=timezone.utc)
+                    # Auto-expire any job stuck for > 4 minutes so the 24/7 loop never hangs.
+                    if (now - ref_time).total_seconds() > 240:
+                        job.status = "failed"
+                        job.progress_message = "Auto-timed out after 4 minutes to prevent crawl hang."
+                        job.completed_at = now
+                        continue
+                still_active = True
+            db.commit()
+            return still_active
         finally:
             db.close()
 
