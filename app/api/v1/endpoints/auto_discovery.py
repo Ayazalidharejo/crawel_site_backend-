@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from app.api.dependencies import get_current_user, require_csrf
 from app.db.session import SessionLocal
+from app.models.analysis_job import AnalysisJob
 from app.models.user import User
 from app.models.website import Website
 from app.services.ai_breakdown_service import (
@@ -46,6 +47,59 @@ def get_auto_discovery_status(
     current_user: User = Depends(get_current_user),
 ):
     return auto_discovery_engine.get_status()
+
+
+@router.get("/live-jobs")
+def get_auto_discovery_live_jobs(
+    current_user: User = Depends(get_current_user),
+):
+    """Single-query active + recent completed jobs for the Real-Time Live Scanner (works at 3,000+ sites)."""
+    from sqlalchemy import desc
+
+    db = SessionLocal()
+    try:
+        active_rows = db.execute(
+            select(AnalysisJob, Website.domain)
+            .join(Website, Website.id == AnalysisJob.website_id)
+            .where(
+                Website.owner_user_id == current_user.id,
+                AnalysisJob.status.in_(["running", "queued"]),
+            )
+            .order_by(desc(AnalysisJob.created_at))
+            .limit(10)
+        ).all()
+
+        completed_rows = db.execute(
+            select(AnalysisJob, Website.domain)
+            .join(Website, Website.id == AnalysisJob.website_id)
+            .where(
+                Website.owner_user_id == current_user.id,
+                AnalysisJob.status == "completed",
+            )
+            .order_by(desc(AnalysisJob.completed_at), desc(AnalysisJob.created_at))
+            .limit(6)
+        ).all()
+
+        def _fmt(j: AnalysisJob, dom: str) -> dict[str, Any]:
+            return {
+                "id": j.id,
+                "website_id": j.website_id,
+                "domain": dom,
+                "job_type": j.job_type,
+                "status": j.status,
+                "progress": j.progress,
+                "progress_message": j.progress_message,
+                "pages_discovered": j.pages_discovered,
+                "pages_processed": j.pages_processed,
+                "pages_failed": j.pages_failed,
+                "started_at": j.started_at.isoformat() if j.started_at else None,
+                "completed_at": j.completed_at.isoformat() if j.completed_at else None,
+                "created_at": j.created_at.isoformat() if j.created_at else None,
+            }
+
+        return [_fmt(j, dom) for j, dom in [*active_rows, *completed_rows]]
+    finally:
+        db.close()
 
 
 @router.patch("/config", dependencies=[Depends(require_csrf)])

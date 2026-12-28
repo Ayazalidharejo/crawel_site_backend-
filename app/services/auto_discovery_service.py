@@ -683,6 +683,48 @@ def _fetch_live_internet_candidates(limit: int = 35) -> list[dict[str, str]]:
         except Exception as exc:
             logger.warning("Product Hunt discovery skipped: %s", exc)
 
+        # Source 4: Wikidata Global Multi-Industry Businesses (100% free, legal, all countries & industries)
+        # Rotates across non-tech & tech sectors: retail, healthcare, education, travel, logistics, finance, etc.
+        wikidata_industries = [
+            ("Q126793", "Retail & E-Commerce"),
+            ("Q31207", "Healthcare & Medical"),
+            ("Q8434", "Education & Training"),
+            ("Q49389", "Travel & Tourism"),
+            ("Q177777", "Logistics & Supply Chain"),
+            ("Q837171", "Financial Services"),
+            ("Q187939", "Manufacturing"),
+            ("Q11451", "Agriculture & Food"),
+            ("Q1664720", "Real Estate & Property"),
+            ("Q7397", "Software & Digital Services"),
+        ]
+        ind_qid, ind_label = wikidata_industries[(page_num - 1) % len(wikidata_industries)]
+        wd_offset = ((page_num - 1) // len(wikidata_industries)) * 25
+        sparql = (
+            f"SELECT ?itemLabel ?website WHERE {{ "
+            f"?item wdt:P31/wdt:P279* wd:Q4830453; wdt:P452 wd:{ind_qid}; wdt:P856 ?website. "
+            f"SERVICE wikibase:label {{ bd:serviceParam wikibase:language 'en'. }} "
+            f"}} LIMIT 25 OFFSET {wd_offset}"
+        )
+        try:
+            wd = client.get(
+                "https://query.wikidata.org/sparql",
+                params={"query": sparql, "format": "json"},
+                headers={"User-Agent": "GetIdea-Research-Bot/1.0", "Accept": "application/sparql-results+json"},
+                timeout=8.0,
+            )
+            if wd.status_code == 200:
+                for row in wd.json().get("results", {}).get("bindings", []):
+                    site_url = row.get("website", {}).get("value", "")
+                    label = row.get("itemLabel", {}).get("value", "")
+                    if isinstance(site_url, str) and site_url.startswith("http"):
+                        add_candidate(
+                            site_url,
+                            label,
+                            f"Global {ind_label} business (Wikidata): {label}",
+                        )
+        except Exception as exc:
+            logger.warning("Wikidata global discovery skipped (%s): %s", ind_label, exc)
+
     return discovered
 
 
